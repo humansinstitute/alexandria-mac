@@ -1,0 +1,389 @@
+import SwiftUI
+
+struct SocialScreen: View {
+    @StateObject private var social: SocialModel
+    @ObservedObject var model: LibraryModel
+    @State private var tab = "Activity"
+    @State private var followKey = ""
+    @State private var groupName = ""
+    @State private var groupMembers = ""
+    @State private var relayText = ""
+    @State private var discoveryName = ""
+    @State private var discoverable = false
+    @State private var readerSearch = ""
+    init(model: LibraryModel) { self.model = model; _social = StateObject(wrappedValue:SocialModel.shared(library:model)) }
+    var body: some View {
+        List {
+            if model.identity == nil { ContentUnavailableView("Your own identity",systemImage:"person.crop.circle",description:Text("Create or import your own identity in Settings. Family members must never share a secret key.")) }
+            else {
+                if social.outbox == nil { Section("Sharing recovery required") { Text("Saved sharing data has been preserved. Outgoing publication is disabled."); NavigationLink("Recover sharing safely") { SocialRecoveryScreen(social:social) } } }
+                Section {
+                    Picker("Social",selection:$tab) { ForEach(["Activity","Inbox","My shares","People","Sharing"],id:\.self) { Text($0) } }.pickerStyle(.menu).accessibilityIdentifier("socialSection")
+                    Text(social.status).font(.caption).foregroundStyle(.secondary)
+                    Button("Refresh and retry deliveries") { social.run { try await social.refresh() } }.disabled(social.busy)
+                }
+                if tab == "Activity" || tab == "Inbox" { feed }
+                if tab == "My shares" { shares }
+                if tab == "People" { people }
+                if tab == "Sharing" { settings }
+            }
+        }
+        .navigationTitle("Social")
+        .overlay { if social.busy { ProgressView().padding().background(.regularMaterial,in:RoundedRectangle(cornerRadius:12)) } }
+        .alert("Sharing",isPresented:Binding(get:{social.error != nil},set:{if !$0 { social.error = nil }})) { Button("OK") { social.error = nil } } message: { Text(social.error ?? "") }
+        .onAppear { relayText = social.local.relays.joined(separator:"\n"); discoverable = social.config.fields["settings"]?.object["value"]?.object["discoverable"] == .bool(true); discoveryName = social.config.fields["settings"]?.object["value"]?.object["discoveryName"]?.string ?? "" }
+        .task { social.outboxItems = (try? await social.queue().items()) ?? [] }
+    }
+    @ViewBuilder var feed: some View {
+        Section(tab == "Inbox" ? "Private items addressed to you" : "Book activity and discussion") {
+            let entries = social.visibleFeed().filter { tab != "Inbox" || $0.encrypted }
+            if entries.isEmpty { Text("No items fetched yet. Refresh after setting up an inbox. Sharing a workspace does not grant access to another person's private library.").foregroundStyle(.secondary) }
+            ForEach(entries) { item in
+                NavigationLink { SocialItemScreen(item:item,social:social) } label: {
+                    VStack(alignment:.leading,spacing:6) {
+                        Text(item.title).font(.headline)
+                        if item.kind != 15 { Text(item.content).lineLimit(4) }
+                        Text((item.encrypted ? "Encrypted · " : "Public · ") + (item.author == model.identity?.publicKey ? "You" : String(item.author.prefix(12)))).font(.caption).foregroundStyle(.secondary)
+                        if let status = social.deliveryLabel(item) { Text(status).font(.caption).foregroundStyle(.secondary) }
+                    }.padding(.vertical,4)
+                }
+            }
+        }
+        Section("Share metadata") {
+            NavigationLink("Create and share a shelf") { SocialComposeScreen(social:social,kind:"Shelf") }
+            NavigationLink("Share reading activity") { SocialComposeScreen(social:social,kind:"Activity") }
+            NavigationLink("Write a review") { SocialComposeScreen(social:social,kind:"Review") }
+        }
+    }
+    @ViewBuilder var shares: some View {
+        Section("EPUB copies and links") {
+            Text("Revocation stops this publication's URL. Copies already received or downloaded cannot be recalled. Identical bytes published by someone else may remain available.").font(.caption)
+            ForEach(social.local.copies) { copy in
+                VStack(alignment:.leading,spacing:6) {
+                    Text(copy.title).font(.headline); Text(copy.mode + " · " + copy.status).font(.caption)
+                    SocialUploadControls(copy:copy,social:social)
+                    if let url = copy.url, !copy.revoked {
+                        ShareLink(item:url) { Label("Copy or send link",systemImage:"square.and.arrow.up") }
+                        Text(copy.mode == "encrypted" ? "Ciphertext link; recipients also need their encrypted file message." : "Anyone with this URL can download the EPUB.").font(.caption)
+                    }
+                    if copy.objectID != nil && !copy.revoked { Button("Revoke publication",role:.destructive) { social.run { try await social.revoke(copy) } } }
+                }
+            }
+            if social.local.copies.isEmpty { Text("Open a book's share action to create a separate EPUB copy.").foregroundStyle(.secondary) }
+        }
+        Section("Private drafts and shelves") {
+            ForEach(social.config.map(collection:"shelves").keys.sorted(),id:\.self) { id in
+                if let value = social.config.map(collection:"shelves")[id], value.object["deleted"] != .bool(true) { NavigationLink(value.object["name"]?.string ?? "Shelf") { SocialComposeScreen(social:social,kind:"Shelf",draftID:id) } }
+            }
+            ForEach(social.config.map(collection:"reviews").keys.sorted(),id:\.self) { id in
+                if let value = social.config.map(collection:"reviews")[id], value.object["deleted"] != .bool(true) { NavigationLink("Review: " + (value.object["bookTitle"]?.string ?? "Book")) { SocialComposeScreen(social:social,kind:"Review",draftID:id) } }
+            }
+        }
+        Section("Shared metadata and public passages") {
+            ForEach(social.config.map(collection:"publications").keys.sorted().filter{ !["inbox","follows"].contains($0) && !$0.hasPrefix("retract:") && (social.config.map(collection:"publications")[$0]?.object["withdrawn"] != .bool(true) || social.config.map(collection:"publications")[$0]?.object["retractPending"] == .bool(true)) },id:\.self) { key in
+                VStack(alignment:.leading) { Text(social.publicationLabel(key)).font(.caption); Button("Stop sharing / remove public post",role:.destructive) { social.run { try await social.withdraw(key:key); try await social.syncConfig() } } }
+            }
+        }
+        Section("Outbox · actual relay results") {
+            Button("Remove completed local queue history") { social.run { try await social.pruneOutbox() } }
+            Text("Keeps pending and retryable deliveries. This does not revoke posts or files.").font(.caption)
+            ForEach(social.outboxItems) { item in
+                VStack(alignment:.leading) {
+                    Text(item.label)
+                    Text(item.cancelled ? "Cancelled" : "Accepted for \(item.delivered) of \(item.deliveries.count) deliveries · \(item.attempts) attempts").font(.caption).foregroundStyle(.secondary)
+                    if let reason = item.holdReason ?? item.lastError { Text(reason).font(.caption) }
+                    Button("Retry same signed events") { social.run { try await social.queue().retry(id:item.id); try await social.flush() } }
+                }
+            }
+            if social.outboxItems.isEmpty { Text("No queued delivery on this device") }
+        }
+    }
+    @ViewBuilder var people: some View {
+        Section("Find opted-in readers") {
+            TextField("Filter discovered readers by name or public identity",text:$readerSearch).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Find opted-in readers on my relays") { social.run { try await social.discoverReaders() } }
+            Text("Only people who published an Alexandria reader announcement are listed. This query does not publish or follow anyone.").font(.caption)
+            ForEach(social.discoveredReaders.filter{readerSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(readerSearch) || (NostrKeys.npub(publicKeyHex:$0.id) ?? $0.id).localizedCaseInsensitiveContains(readerSearch)}) { reader in
+                VStack(alignment:.leading) { Text(reader.name).font(.headline); Text(NostrKeys.npub(publicKeyHex:reader.id) ?? reader.id).font(.caption).textSelection(.enabled); Button("Follow reader") { social.run { if !social.followsLoaded { try await social.refresh() }; try await social.follow(reader.id,enabled:true) } } }
+            }
+        }
+        Section("People I follow") {
+            TextField("Reader npub",text:$followKey).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Follow") { social.run { try await social.follow(followKey,enabled:true) } }
+            ForEach(social.follows,id:\.self) { key in
+                HStack { Text(NostrKeys.npub(publicKeyHex:key) ?? key).font(.caption).lineLimit(2); Spacer(); Button("Unfollow") { social.run { try await social.follow(key,enabled:false) } } }
+            }
+        }
+        Section("Private groups") {
+            Text("Group names and membership are encrypted to your own identity. Members are not notified; only explicit shares deliver content.").font(.caption)
+            TextField("Group name",text:$groupName)
+            TextField("Members' npubs, separated by spaces",text:$groupMembers,axis:.vertical).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Create encrypted group") { social.run { try await social.saveGroup(name:groupName,members:groupMembers) } }
+            ForEach(social.local.groups) { group in NavigationLink { SocialGroupEditScreen(group:group,social:social) } label: { VStack(alignment:.leading) { Text(group.name); Text("\(group.members.count) members").font(.caption) } } }
+        }
+    }
+    @ViewBuilder var settings: some View {
+        Section("Relays and inbox") {
+            TextField("wss://relay.example",text:$relayText,axis:.vertical).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Save relays") {
+                do { try social.saveRelays(relayText.split(whereSeparator:{$0.isWhitespace || $0 == ","}).map(String.init)) } catch { social.error = error.localizedDescription }
+            }
+            Button("Publish my inbox relay list") { social.run { try await social.setInbox() } }
+            Text("NIP-17 private messages are sent only to each recipient's advertised inbox. Ask your family member to publish their own inbox list too. Public relay metadata is visible to anyone.").font(.caption)
+        }
+        Section("Sharing defaults") { NavigationLink("Choose defaults for shelves, activity, reviews and EPUBs") { SocialDefaultsScreen(social:social) }; Text("Every default starts at Only me. A default never publishes an item by itself.").font(.caption) }
+        Section("Reader discovery · opt in") {
+            Toggle("Find me as an Alexandria reader",isOn:$discoverable)
+            TextField("Public display name (optional)",text:$discoveryName)
+            Text("Enabling this announces your identity publicly. Turning it off withdraws the announcement and requests deletion; cached copies may remain.").font(.caption)
+            Button(discoverable ? "Publish reader discovery" : "Withdraw reader discovery") { social.run { try await social.discover(enabled:discoverable,name:discoveryName) } }
+        }
+        Section("Privacy") {
+            Text("Your reading position, notes, bookmarks and private highlights stay encrypted to your own identity. Publishing a shelf shares book metadata only. Publishing an EPUB always requires a separate confirmation.")
+            Text("Recipients are resolved when you share; later group or follow changes do not grant older items to new people or recall existing copies.")
+        }
+    }
+}
+
+struct SocialAudiencePicker: View {
+    @Binding var audience: String
+    var groups: [SocialGroupRecord]
+    var allowPrivate = true
+    var body: some View {
+        Picker("Audience",selection:$audience) {
+            if allowPrivate { Text("Only me · nothing published").tag("private") }
+            Text("Public · anyone").tag("public")
+            Text("People I follow · encrypted").tag("follows")
+            ForEach(groups) { Text("Group: " + $0.name + " · encrypted").tag($0.id) }
+        }
+    }
+}
+
+struct SocialComposeScreen: View {
+    @ObservedObject var social: SocialModel
+    let kind: String
+    var draftID: String? = nil
+    @State private var selectedBooks = Set<String>()
+    @State private var initialized = false
+    @State private var selected = ""
+    @State private var name = ""
+    @State private var text = ""
+    @State private var audience = "private"
+    @State private var rating = 0
+    @State private var spoiler = false
+    @State private var percent = 0
+    var body: some View {
+        Form {
+            Section {
+                if kind == "Shelf" { TextField("Shelf name",text:$name); Text("Select books for this shelf. Only metadata is shared; no EPUB is uploaded.").font(.caption); ForEach(social.library.disk.books) { book in Toggle(book.title,isOn:Binding(get:{selectedBooks.contains(book.id)},set:{if $0 {selectedBooks.insert(book.id)} else {selectedBooks.remove(book.id)}})) } }
+                else {
+                    Picker("Book",selection:$selected) { Text("Choose a book").tag(""); ForEach(social.library.disk.books) { Text($0.title).tag($0.id) } }
+                }
+                if kind == "Review" {
+                    TextField("Your review",text:$text,axis:.vertical).lineLimit(4...12)
+                    Picker("Rating",selection:$rating) { Text("No rating").tag(0); ForEach(1...5,id:\.self) { Text("\($0) / 5").tag($0) } }
+                    Toggle("Contains spoilers",isOn:$spoiler)
+                }
+                if kind == "Activity" { Picker("Coarse progress",selection:$percent) { ForEach([0,25,50,75,100],id:\.self) { Text("\($0)%").tag($0) } }; Text("Your exact position and locator are never included.").font(.caption) }
+                SocialAudiencePicker(audience:$audience,groups:social.local.groups)
+                Text(audience == "public" ? "Anyone can read this metadata, including outside your workspace." : audience == "private" ? "Only me does not publish anything." : "Each selected recipient receives a separate encrypted gift wrap.").font(.caption)
+                Button(audience == "public" ? "Publish publicly" : "Share with selected audience") { social.run { try await publish() } }.disabled(social.busy)
+            }
+        }.navigationTitle(kind).onAppear { loadDraft() }
+    }
+    func loadDraft() {
+        guard !initialized else { return }; initialized = true
+        audience = social.defaultAudience(kind == "Shelf" ? "shelf" : kind == "Activity" ? "activity" : "review")
+        guard let draftID else { return }
+        let collection = kind == "Shelf" ? "shelves" : "reviews"
+        guard let o = social.config.map(collection:collection)[draftID]?.object else { return }
+        name = o["name"]?.string ?? ""; text = o["text"]?.string ?? ""; rating = Int(o["rating"]?.integer ?? 0); spoiler = o["spoiler"] == .bool(true)
+        selectedBooks = Set(o["books"]?.array.compactMap(\.string) ?? [])
+        selected = o["book"]?.object["sha256"]?.string ?? social.library.disk.books.first(where:{$0.isbn == o["book"]?.object["isbn"]?.string})?.id ?? ""
+        let a = o["audience"]?.object ?? [:]; audience = a["kind"]?.string == "group" ? (a["groupId"]?.string ?? "private") : (a["kind"]?.string ?? audience)
+    }
+    func publish() async throws {
+        if kind == "Shelf" { try await social.saveShelf(name:name,audience:audience,id:draftID,bookIDs:selectedBooks) }
+        else {
+            guard let book = social.library.disk.books.first(where:{$0.id == selected}) else { throw AlexandriaError.invalid("Choose a book") }
+            if kind == "Activity" { try await social.shareActivity(book:book,progress:percent,audience:audience) }
+            else { try await social.saveReview(book:book,text:text,rating:rating == 0 ? nil : rating,spoiler:spoiler,audience:audience) }
+        }
+    }
+
+}
+
+struct SocialItemScreen: View {
+    var item: SocialFeedItem
+    @ObservedObject var social: SocialModel
+    @State private var reply = ""
+    var body: some View {
+        List {
+            Section(item.title) {
+                Text(item.encrypted ? "Private encrypted delivery to your identity" : "Public · anyone can read").font(.caption)
+                Text(NostrKeys.npub(publicKeyHex:item.author) ?? item.author).font(.caption).textSelection(.enabled)
+                if item.kind != 15 { Text(item.content).textSelection(.enabled) }
+                if let rating = item.tag("rating") { Text("Rating: " + rating + " / 5") }
+                if (item.kind == 15 || item.kind == 1063) && item.author != social.library.identity?.publicKey { Button("Download verified EPUB to my private library") { social.run { try await social.receive(item) } } }
+            }
+            if item.kind == 1111 {
+                Section("Discussion") {
+                    ForEach(social.replies(to:item)) { child in
+                        NavigationLink { SocialItemScreen(item:child,social:social) } label: { VStack(alignment:.leading) { Text(child.content); Text(String(child.author.prefix(12))).font(.caption) } }
+                    }
+                    TextField("Reply",text:$reply,axis:.vertical)
+                    Text(item.encrypted ? "This reply is encrypted to the author only." : "This reply will be public.").font(.caption)
+                    Button(item.encrypted ? "Send private reply" : "Publish reply") { social.run { try await sendReply() } }
+                }
+            }
+        }.navigationTitle("Book discussion")
+        .alert("Sharing",isPresented:Binding(get:{social.error != nil},set:{if !$0 { social.error = nil }})) { Button("OK"){ social.error = nil } } message:{ Text(social.error ?? "") }
+    }
+    func sendReply() async throws {
+        guard let root = item.tag("I"), let ref = SocialBookReference.parse(root) else { throw AlexandriaError.invalid("Missing review book reference") }
+        let template = try SocialEvents.reply(ref:ref,parentId:item.id,parentAuthor:item.author,text:reply)
+        try await social.enqueue(template,audience:item.encrypted ? "direct" : "public",key:"reply:"+UUID().uuidString,label:"Book reply",directRecipients:item.encrypted ? [item.author] : nil)
+        reply = ""
+    }
+}
+
+struct BookShareScreen: View {
+    let book: Book
+    @StateObject private var social: SocialModel
+    @State private var mode = "encrypted"
+    @State private var audience = "private"
+    @State private var confirmed = false
+    init(book: Book, model: LibraryModel) { self.book = book; _social = StateObject(wrappedValue:SocialModel.shared(library:model)) }
+    var body: some View {
+        Form {
+            Section(book.title) {
+                Picker("Share EPUB",selection:$mode) {
+                    Text("Private recipients · encrypted EPUB").tag("encrypted")
+                    Text("Public · announce to relays").tag("public")
+                    Text("Share a link · no relay announcement").tag("link")
+                }.accessibilityIdentifier("epubShareMode")
+                if mode == "encrypted" {
+                    Picker("Recipients",selection:$audience) { Text("Choose recipients").tag("private"); Text("People I follow").tag("follows"); ForEach(social.local.groups) { Text($0.name).tag($0.id) } }.accessibilityIdentifier("epubRecipients")
+                    Button("Refresh follows and groups") { social.run { try await social.refresh() } }
+                    Text("Only the selected identities can decrypt the EPUB. Each person needs an advertised NIP-17 inbox.").font(.caption)
+                } else { Text("Anyone with the URL can download the plaintext EPUB. The URL is not secret access control.").font(.caption) }
+                Toggle("I have the right to redistribute this EPUB",isOn:$confirmed).accessibilityIdentifier("redistributionConsent")
+                Text("This uploads a separate copy. Your private-library object and personal reading data are not published. Downloaded copies cannot be recalled.").font(.caption)
+                Text("Keep Alexandria open for uploads. iOS may suspend work in the background. Saved attempts resume after a refresh; an interrupted PUT restarts the same object upload from the beginning because this storage contract has no byte-range resume. Expired upload authorization requires revoking the old attempt and explicitly starting a new one.").font(.caption)
+                Button(mode == "link" ? "Upload and create link" : "Upload and share EPUB") { social.run { try await social.shareBook(book,mode:mode,audience:audience,confirmed:confirmed) } }.disabled(!confirmed || social.busy || (mode == "encrypted" && audience == "private")).accessibilityIdentifier("shareEPUBAction")
+            }
+            ForEach(social.local.copies.filter{$0.bookHash == book.id}) { copy in
+                Section("Share attempt") {
+                    Text(copy.status)
+                    SocialUploadControls(copy:copy,social:social)
+                    if let url = copy.url, !copy.revoked { ShareLink(item:url) { Label("Copy or send link",systemImage:"square.and.arrow.up") }; Text(url).font(.caption).textSelection(.enabled) }
+                    if copy.objectID != nil && !copy.revoked { Button("Revoke this publication",role:.destructive) { social.run { try await social.revoke(copy) } } }
+                }
+            }
+        }.navigationTitle("Share EPUB").onAppear { let suggested = social.defaultAudience("file"); if suggested == "public" { mode = "public" } else { audience = suggested } }
+        .overlay { if social.busy { ProgressView().padding().background(.regularMaterial,in:RoundedRectangle(cornerRadius:12)) } }
+        .alert("Share EPUB",isPresented:Binding(get:{social.error != nil},set:{if !$0 { social.error = nil }})) { Button("OK"){ social.error = nil } } message:{ Text(social.error ?? "") }
+    }
+}
+
+struct PublicPassageScreen: View {
+    let book: Book
+    let text: String
+    @StateObject private var social: SocialModel
+    @State private var comment = ""
+    @State private var published = false
+    @State private var includeCover = false
+    init(book: Book, text: String, model: LibraryModel) { self.book = book; self.text = text; _social = StateObject(wrappedValue:SocialModel.shared(library:model)) }
+    var body: some View {
+        Form {
+            Section("Exact public quote") { Text(text).textSelection(.enabled); Text(book.title); Text(book.authors.joined(separator:", ")) }
+            Section("Optional public comment") { TextField("Comment",text:$comment,axis:.vertical) }
+            if book.coverFilename != nil && social.library.disk.workspace != nil { Section { Toggle("Include the book’s cover",isOn:$includeCover); Text("A fresh metadata-free JPEG is uploaded for this post. If upload fails, you can explicitly turn this off and publish without a cover.").font(.caption) } }
+            Section("Audience: public · anyone") {
+                Text("This publishes this passage as a NIP-84 highlight. Your EPUB, locator, reading position, notes and other highlights are not included.")
+                Text("Relays: " + social.local.relays.joined(separator:", ")).font(.caption)
+                Button(published ? "Queued · see Social → My shares" : "Publish publicly") {
+                    social.run {
+                        try await social.publishPassage(book:book,text:text,comment:comment,includeCover:includeCover); published = true
+                    }
+                }.disabled(social.busy || published)
+            }
+        }.navigationTitle("Share passage")
+        .alert("Public passage",isPresented:Binding(get:{social.error != nil},set:{if !$0 { social.error = nil }})) { Button("OK"){ social.error = nil } } message:{ Text(social.error ?? "") }
+    }
+}
+
+struct SocialGroupEditScreen: View {
+    let group: SocialGroupRecord
+    @ObservedObject var social: SocialModel
+    @State private var name = ""
+    @State private var members = ""
+    var body: some View {
+        Form {
+            TextField("Group name",text:$name)
+            TextField("Public member identities",text:$members,axis:.vertical).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Text("Removing a member prevents queued content and future deliveries to them. It cannot recall anything they already received.").font(.caption)
+            Button("Save group changes") { social.run { try await social.saveGroup(name:name,members:members,existing:group) } }
+            Button("Delete group",role:.destructive) { social.run { try await social.deleteGroup(group) } }
+        }.navigationTitle("Edit group")
+        .onAppear { name = group.name; members = group.members.map{NostrKeys.npub(publicKeyHex:$0) ?? $0}.joined(separator:"\n") }
+        .alert("Group",isPresented:Binding(get:{social.error != nil},set:{if !$0 { social.error = nil }})) { Button("OK"){social.error = nil} } message:{Text(social.error ?? "")}
+    }
+}
+
+struct SocialDefaultsScreen: View {
+    @ObservedObject var social: SocialModel
+    @State private var shelf = "private"
+    @State private var activity = "private"
+    @State private var review = "private"
+    @State private var file = "private"
+    var body: some View {
+        Form {
+            Section("Shelves") { SocialAudiencePicker(audience:$shelf,groups:social.local.groups) }
+            Section("Reading activity") { SocialAudiencePicker(audience:$activity,groups:social.local.groups) }
+            Section("Reviews") { SocialAudiencePicker(audience:$review,groups:social.local.groups) }
+            Section("Suggested EPUB audience") { SocialAudiencePicker(audience:$file,groups:social.local.groups); Text("EPUB redistribution always needs its own explicit confirmation.").font(.caption) }
+            Button("Save defaults privately") { social.run { try await social.setDefaults(["shelf":shelf,"activity":activity,"review":review,"file":file]) } }
+        }.navigationTitle("Sharing defaults")
+        .onAppear { shelf = social.defaultAudience("shelf"); activity = social.defaultAudience("activity"); review = social.defaultAudience("review"); file = social.defaultAudience("file") }
+        .alert("Sharing defaults",isPresented:Binding(get:{social.error != nil},set:{if !$0 { social.error = nil }})) { Button("OK"){social.error = nil} } message:{Text(social.error ?? "")}
+    }
+}
+
+struct SocialUploadControls: View {
+    let copy: ShareCopy
+    @ObservedObject var social: SocialModel
+    var body: some View {
+        if let attempt = social.local.uploads[copy.id], !attempt.completed, !copy.revoked {
+            if social.activeUpload == copy.id {
+                if let value = social.uploadProgress { ProgressView(value:value); Text("Upload \(Int(value*100))% · verifying before publication").font(.caption) }
+                Button("Cancel upload",role:.destructive) { social.cancelUpload(copy.id) }
+            } else {
+                Text(attempt.phase).font(.caption)
+                Button("Retry saved upload") { social.run { if attempt.mode == "encrypted" && !social.followsLoaded { try await social.refresh() }; if social.local.uploads[copy.id]?.completed != true { try await social.continueShare(copy.id) } } }.disabled(social.busy)
+                if !attempt.cancelled { Button("Cancel queued upload",role:.destructive) { social.cancelUpload(copy.id) } }
+            }
+        }
+    }
+}
+
+struct SocialRecoveryScreen: View {
+    @ObservedObject var social: SocialModel
+    @State private var confirm = false
+    var body: some View {
+        Form {
+            Text("Recovery archives and verifies all existing sharing state before starting an empty local sharing queue. Archived queued content will never be sent automatically. Your EPUB library, reading positions, notes and bookmarks are preserved.")
+            Text("Already public posts and file copies may still exist. Refresh after recovery to recover storage bookkeeping for revocation; archived records may be needed for older posts.")
+            Button("Archive originals and recover sharing",role:.destructive) { confirm = true }.disabled(social.outbox != nil)
+            if !social.recoveryFiles.isEmpty {
+                Text("Original sharing files were archived on this device. They may contain private sharing history and file decryption material. Export only to a trusted protected location.").font(.caption)
+                ForEach(social.recoveryFiles,id:\.self) { file in ShareLink(item:file) { Label("Export archived " + file.lastPathComponent,systemImage:"square.and.arrow.up") } }
+                Text(social.status).font(.caption)
+            }
+        }.navigationTitle("Recover sharing")
+        .confirmationDialog("Archive and replace local sharing state?",isPresented:$confirm,titleVisibility:.visible) {
+            Button("Archive, then start empty sharing queue",role:.destructive) { do { try social.recoverSharing() } catch { social.error = error.localizedDescription } }
+        } message: { Text("All three original files are copied and verified first. Existing queued publications will not be replayed. Library and personal reading data are preserved.") }
+        .alert("Sharing recovery",isPresented:Binding(get:{social.error != nil},set:{if !$0 {social.error = nil}})) {Button("OK"){social.error = nil}} message:{Text(social.error ?? "")}
+    }
+}

@@ -1,0 +1,34 @@
+tmp/
+.DS_Store
+*.xcuserstate
+xcuserdata/
+.build/
+
+# Local instructions and configuration
+/AGENTS.md
+.env
+.env.*
+!.env.example
+*.local.xcconfig
+
+# Build, test and distribution outputs
+DerivedData/
+build/
+.swiftpm/
+*.xcresult/
+*.xcarchive/
+*.app/
+*.dSYM/
+*.ipa
+*.dmg
+*.pkg
+*.log
+
+# Signing and local test credentials
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.p8
+*.pem
+*.key
+*.keychain-db
