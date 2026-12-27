@@ -23,9 +23,12 @@ struct SocialLocalDisk: Codable {
     var directRecipients: [String:[String]] = [:]
     var signedTimes: [String:Int] = [:]
     var uploads: [String:SocialUploadAttempt] = [:]
+    var unfinishedCollection: CollectionPlan?
+    var inboxTruncated: Bool?
+    var importedShelves: [String:String] = [:]
     var deliveryHistory: [String:SocialDeliverySummary] = [:]
     init() {}
-    enum CodingKeys: String,CodingKey { case relays,copies,feed,seen,pendingFollows,follows,inbox,groups,tombstones,deletedAddresses,policies,directRecipients,signedTimes,uploads,deliveryHistory }
+    enum CodingKeys: String,CodingKey { case unfinishedCollection,inboxTruncated,importedShelves,relays,copies,feed,seen,pendingFollows,follows,inbox,groups,tombstones,deletedAddresses,policies,directRecipients,signedTimes,uploads,deliveryHistory }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy:CodingKeys.self)
         relays = try c.decodeIfPresent([String].self,forKey:.relays) ?? ["wss://relay.primal.net"]
@@ -42,6 +45,9 @@ struct SocialLocalDisk: Codable {
         directRecipients = try c.decodeIfPresent([String:[String]].self,forKey:.directRecipients) ?? [:]
         signedTimes = try c.decodeIfPresent([String:Int].self,forKey:.signedTimes) ?? [:]
         uploads = try c.decodeIfPresent([String:SocialUploadAttempt].self,forKey:.uploads) ?? [:]
+        unfinishedCollection = try c.decodeIfPresent(CollectionPlan.self,forKey:.unfinishedCollection)
+        inboxTruncated = try c.decodeIfPresent(Bool.self,forKey:.inboxTruncated)
+        importedShelves = try c.decodeIfPresent([String:String].self,forKey:.importedShelves) ?? [:]
         deliveryHistory = try c.decodeIfPresent([String:SocialDeliverySummary].self,forKey:.deliveryHistory) ?? [:]
     }
 }
@@ -55,6 +61,7 @@ struct SocialUploadAttempt: Codable {
     var nonceHex: String?
     var payloadHash: String
     var plainSize: Int
+    var batch: EPUBBatch?
     var phase = "Prepared on device"
     var cancelled = false
     var completed = false
@@ -204,6 +211,31 @@ struct SocialGroupRecord: Codable, Identifiable { var id: String; var name: Stri
         let urls = newest.tags.filter { $0.count > 1 && $0[0] == "relay" }.map { $0[1] }.filter { URL(string:$0)?.scheme == "wss" }
         guard !urls.isEmpty, urls.count <= 8 else { throw AlexandriaError.invalid("Recipient has no supported secure inbox relay") }; return urls
     }
+    func readInbox(identity: Identity, fetch: ([String:Any]) async throws -> (events:[NostrEvent],capped:Bool)) async throws {
+        var filter: [String:Any] = ["kinds":[1059],"#p":[identity.publicKey],"limit":500]
+        var seen = Set(local.seen)
+        for _ in 0..<24 {
+            try Task.checkCancellation()
+            let page = try await fetch(filter)
+            try checkContext()
+            for wrap in page.events where seen.insert(wrap.id).inserted {
+                guard let rumor = try? await SocialGiftWrap.unwrapAsync(wrap,identity:identity) else { continue }
+                try checkContext()
+                ingest(.init(id:rumor.id,author:rumor.pubkey,kind:rumor.kind,tags:rumor.tags,content:rumor.content,at:rumor.created_at,encrypted:true))
+                local.seen.append(wrap.id)
+            }
+            guard page.capped else { return }
+            guard let oldest = page.events.map(\.created_at).min(), oldest > 0 else { break }
+            // Inclusive until recovers ties at the page boundary. A full second
+            // cannot be subdivided by NIP-01, so flag that gap and keep paging.
+            if let cursor = filter["until"] as? Int, oldest >= cursor {
+                local.inboxTruncated = true
+                filter["until"] = cursor - 1
+            } else { filter["until"] = oldest }
+        }
+        local.inboxTruncated = true
+    }
+
     func refresh() async throws {
         let identity = try signer()
         for copy in local.copies where copy.mode == "cover" && !copy.revoked && !copy.status.hasPrefix("Public cover") {
@@ -241,17 +273,14 @@ struct SocialGroupRecord: Codable, Identifiable { var id: String; var name: Stri
         for event in events { if event.kind != 3 && event.kind != 10050 && event.kind != 30000 { ingest(event:event,encrypted:false) } }
         let inboxes = local.inbox?.tags.filter{$0.count > 1 && $0[0] == "relay"}.map{$0[1]} ?? []
         for url in inboxes.prefix(8) where URL(string:url)?.scheme == "wss" {
-            let wraps = try await relay.query(relay:url,filter:["kinds":[1059],"#p":[identity.publicKey],"limit":500],identity:identity,timeout:12)
-            try checkContext()
-            for wrap in wraps where !local.seen.contains(wrap.id) {
-                guard let rumor = try? await SocialGiftWrap.unwrapAsync(wrap,identity:identity) else { continue }
-                ingest(.init(id:rumor.id,author:rumor.pubkey,kind:rumor.kind,tags:rumor.tags,content:rumor.content,at:rumor.created_at,encrypted:true))
-                local.seen.append(wrap.id)
+            try await readInbox(identity:identity) { filter in
+                try await self.relay.queryPage(relay:url,filter:filter,identity:identity)
             }
         }
         local.seen = Array(local.seen.suffix(10000))
         var budget = 8*1024*1024; var bounded: [SocialFeedItem] = []
         for item in local.feed.sorted(by:{$0.at > $1.at}).prefix(1000) { let size = (try? JSONEncoder().encode(item).count) ?? Int.max; if size <= budget { budget -= size; bounded.append(item) } }
+        if bounded.filter({$0.kind == 15}).count < local.feed.filter({$0.kind == 15}).count { local.inboxTruncated = true }
         local.feed = bounded
         try save(); try await flush(); try await resumeUploads()
         for (key,value) in config.map(collection:"publications") where value.object["retractPending"] == .bool(true) { try await withdraw(key:key) }
@@ -411,8 +440,8 @@ struct SocialGroupRecord: Codable, Identifiable { var id: String; var name: Stri
                 guard original["kind"]?.string == "private", local.directRecipients[key] != nil else { continue }
                 policies[key] = Set(local.directRecipients[key] ?? []).intersection(frozen)
             } else if audience == "follows" {
-                guard original["kind"]?.string == "follows" else { continue }
-                policies[key] = Set((try? recipients(audience)) ?? []).intersection(frozen)
+                guard original["kind"]?.string == "follows", followsLoaded else { continue }
+                policies[key] = Set(follows).intersection(frozen)
             } else if audience != "public" && audience != "private" {
                 guard original["kind"]?.string == "group", original["groupId"]?.string == audience else { continue }
                 policies[key] = Set((try? recipients(audience)) ?? []).intersection(frozen)
@@ -694,7 +723,7 @@ struct SocialGroupRecord: Codable, Identifiable { var id: String; var name: Stri
     func metadata(_ book: Book) -> SocialBook { SocialBook(title:book.title,authors:book.authors,isbn:book.isbn) }
     func reference(_ book: Book) throws -> SocialBookReference { try SocialBookReference(isbn:book.isbn,sha256:book.id) }
     func payloadURL(_ id: String) -> URL { path.deletingLastPathComponent().appendingPathComponent("upload-"+id+".bin") }
-    func shareBook(_ book: Book, mode: String, audience: String, confirmed: Bool) async throws {
+    func shareBook(_ book: Book, mode: String, audience: String, confirmed: Bool, batch: EPUBBatch? = nil, selected: Set<String>? = nil) async throws {
         try checkContext()
         guard confirmed else { throw AlexandriaError.invalid("Confirm your right to redistribute this EPUB") }
         guard library.disk.workspace != nil else { throw AlexandriaError.invalid("Connect an NStack workspace with app-bound sharing storage") }
@@ -702,13 +731,19 @@ struct SocialGroupRecord: Codable, Identifiable { var id: String; var name: Stri
             throw AlexandriaError.invalid("This book already has an unfinished share. Retry or cancel that saved attempt first.")
         }
         let privateShare = mode == "encrypted"
-        let people = privateShare ? try recipients(audience) : []
+        if let batch { try EPUBBatch.validate(count:batch.count,names:batch.shelves) }
+        var people = privateShare && selected == nil ? try recipients(audience) : []
+        if let selected {
+            guard privateShare, audience == "follows", batch != nil, followsLoaded, !selected.isEmpty, selected.count <= 500, selected.isSubset(of:follows) else { throw AlexandriaError.invalid("Review selected follows") }
+            people = selected.sorted()
+        }
         let bytes = try Data(contentsOf:library.file(book),options:.mappedIfSafe)
+        guard SHA256Hex.of(bytes) == book.id else { throw AlexandriaError.invalid("EPUB checksum changed") }
         var payload = bytes; var key: Data?; var nonce: Data?
         if privateShare { let encrypted = try await Task.detached(priority:.userInitiated) { try SharedEPUB.encrypt(bytes) }.value; try checkContext(); payload = encrypted.bytes; key = encrypted.key; nonce = encrypted.nonce }
         var copy = ShareCopy(mode:mode,bookHash:book.id,title:book.title)
         if mode == "link" { copy.id = "link-" + copy.id }
-        let attempt = SocialUploadAttempt(id:copy.id,mode:mode,audience:audience,recipients:people,keyHex:key?.hex,nonceHex:nonce?.hex,payloadHash:SHA256Hex.of(payload),plainSize:bytes.count)
+        let attempt = SocialUploadAttempt(id:copy.id,mode:mode,audience:audience,recipients:people,keyHex:key?.hex,nonceHex:nonce?.hex,payloadHash:SHA256Hex.of(payload),plainSize:bytes.count,batch:batch)
         local.copies.append(copy); local.uploads[copy.id] = attempt
         // Intent/key/recipient snapshot is durable before any publication or byte upload.
         try save(); try payload.write(to:payloadURL(copy.id),options:[.atomic,.completeFileProtection])
@@ -723,7 +758,7 @@ struct SocialGroupRecord: Codable, Identifiable { var id: String; var name: Stri
         if attempt.mode == "encrypted" { guard let key = attempt.keyHex, let nonce = attempt.nonceHex, SocialGiftWrap.validHex(key,bytes:32), SocialGiftWrap.validHex(nonce,bytes:12), !attempt.recipients.isEmpty, attempt.recipients.count <= 500, attempt.recipients.allSatisfy({SocialGiftWrap.validHex($0,bytes:32)}) else { throw AlexandriaError.invalid("Saved encrypted upload metadata is invalid; use sharing recovery") } }
         guard let workspace = library.disk.workspace, let book = library.disk.books.first(where:{$0.id == copy.bookHash}) else { throw AlexandriaError.invalid("The original book or workspace is unavailable") }
         if attempt.mode == "encrypted" {
-            let current = Set(try recipients(attempt.audience))
+            let current = try attempt.batch != nil && attempt.audience == "follows" && followsLoaded ? Set(follows) : Set(recipients(attempt.audience))
             guard Set(attempt.recipients).isSubset(of:current) else {
                 try await queue().cancel(key:"file:"+id)
                 throw AlexandriaError.invalid("The audience was narrowed. Revoke this attempt, then explicitly create a fresh share with a new encryption key.")
@@ -750,7 +785,8 @@ struct SocialGroupRecord: Codable, Identifiable { var id: String; var name: Stri
                 if attempt.mode == "encrypted" {
                     var people = attempt.recipients
                     if (try? await inboxRelays(identity.publicKey)) != nil { people.append(identity.publicKey) }
-                    let template = try SocialEvents.privateFile(recipient:attempt.recipients[0],url:published.1,keyHex:attempt.keyHex!,nonceHex:attempt.nonceHex!,cipherSHA:attempt.payloadHash,plainSHA:book.id,size:Int64(attempt.plainSize),book:metadata(book))
+                    var template = try SocialEvents.privateFile(recipient:attempt.recipients[0],url:published.1,keyHex:attempt.keyHex!,nonceHex:attempt.nonceHex!,cipherSHA:attempt.payloadHash,plainSHA:book.id,size:Int64(attempt.plainSize),book:metadata(book))
+                    template.tags += attempt.batch?.tags ?? []
                     // Keep the original group/follow policy for revalidation; never broaden a retry's snapshot.
                     try await enqueue(template,audience:attempt.audience,key:"file:"+id,label:book.title,directRecipients:people)
                 } else {
@@ -776,9 +812,14 @@ struct SocialGroupRecord: Codable, Identifiable { var id: String; var name: Stri
         try? save()
     }
     func resumeUploads() async throws {
+        var failure: Error?
         for attempt in local.uploads.values.sorted(by:{$0.id < $1.id}) where !attempt.cancelled && !attempt.completed {
-            try await continueShare(attempt.id)
+            try checkContext()
+            try Task.checkCancellation()
+            do { try await continueShare(attempt.id) }
+            catch { failure = failure ?? error }
         }
+        if let failure { throw failure }
     }
     func publicationKey(for copy: ShareCopy) -> String {
         if let key = copy.publicationKey { return key }
@@ -821,10 +862,179 @@ struct SocialGroupRecord: Codable, Identifiable { var id: String; var name: Stri
         } else { guard item.kind == 1063, item.tag("m") == "application/epub+zip", item.tag("x") == hash else { throw AlexandriaError.invalid("Invalid public EPUB metadata") } }
         guard let url = URL(string:encrypted ? item.content : (item.tag("url") ?? "")) else { throw AlexandriaError.invalid("Invalid file URL") }
         let shared = SharedEPUB(url:url,plaintextHash:hash,size:size,ciphertextHash:encrypted ? item.tag("x") : nil,key:encrypted ? item.tag("decryption-key").flatMap(Data.init(hex:)) : nil,nonce:encrypted ? item.tag("decryption-nonce").flatMap(Data.init(hex:)) : nil)
-        let bytes = try await shared.download(); try checkContext()
+        if encrypted {
+            guard shared.key?.count == 32, shared.nonce?.count == 12, shared.ciphertextHash != nil else { throw AlexandriaError.invalid("Incomplete private file key") }
+        }
+        let bytes = try await shared.download(session:library.transferSession); try checkContext()
         let temporary = library.directory.appendingPathComponent(UUID().uuidString+".epub")
         defer { try? FileManager.default.removeItem(at:temporary) }
         try bytes.write(to:temporary,options:.completeFileProtection); _ = try await library.importBook(temporary)
         status = "Verified EPUB added to your private offline library"
+    }
+}
+
+struct CollectionPlan: Codable {
+    let id: String
+    let scope: String
+    let recipients: Set<String>
+    let files: [String:[String]]
+
+    func validateFiles() throws {
+        try EPUBBatch.validateCount(files.count)
+        for names in files.values {
+            try EPUBBatch.validateNames(names)
+        }
+    }
+}
+
+struct EPUBBatch: Codable, Equatable {
+    let id: String
+    let scope: String
+    let count: Int
+    let shelves: [String]
+
+    static func validate(count: Int, names: [String]) throws {
+        try validateCount(count)
+        try validateNames(names)
+    }
+
+    static func validateCount(_ count: Int) throws {
+        guard (1...500).contains(count) else { throw AlexandriaError.invalid("Send 1–500 EPUBs at a time. Split larger libraries into shelves.") }
+    }
+
+    static func validateNames(_ names: [String]) throws {
+        guard names.count <= 100, names.allSatisfy({ !$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && $0.utf16.count <= 80 }) else {
+            throw AlexandriaError.invalid("Choose at most 100 shelves per EPUB with nonempty names up to 80 UTF-16 units each.")
+        }
+    }
+
+    var tags: [[String]] {
+        [["alexandria-batch",id,scope,String(count)]] + shelves.map { ["alexandria-shelf",$0] }
+    }
+
+    static func parse(_ tags: [[String]]) -> Self? {
+        let headers = tags.filter { $0.first == "alexandria-batch" }
+        guard headers.count == 1, let h = headers.first, h.count == 4,
+              UUID(uuidString:h[1]) != nil, ["book","shelf","library"].contains(h[2]),
+              let count = Int(h[3]), count > 0 else { return nil }
+        let names = tags.compactMap { tag -> String? in
+            guard tag.count == 2, tag[0] == "alexandria-shelf", tag[1].utf16.count <= 80,
+                  !tag[1].trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
+            return tag[1]
+        }
+        guard names.count == tags.filter({$0.first == "alexandria-shelf"}).count, names.count <= 100 else { return nil }
+        return Self(id:h[1].lowercased(),scope:h[2],count:count,shelves:Array(Set(names)).sorted())
+    }
+}
+
+extension SocialFeedItem {
+    var batch: EPUBBatch? { EPUBBatch.parse(tags) }
+    var collectionID: String { author + "/" + (batch?.id ?? id) }
+}
+
+extension SocialModel {
+    func sendCollection(_ plan: CollectionPlan) async throws {
+        try checkContext()
+        guard local.unfinishedCollection == nil || local.unfinishedCollection?.id == plan.id,
+              library.disk.workspace != nil, followsLoaded, !plan.recipients.isEmpty,
+              plan.recipients.isSubset(of:follows), plan.recipients.count <= 500 else {
+            throw AlexandriaError.invalid("Connect NStack, refresh follows and check the selected recipients or unfinished collection.")
+        }
+        try plan.validateFiles()
+        local.unfinishedCollection = plan
+        try save()
+        var failures = [String]()
+        for hash in plan.files.keys.sorted() {
+            try checkContext()
+            try Task.checkCancellation()
+            // A prepared attempt owns its key, ciphertext and retry or cancellation state.
+            if local.copies.contains(where: { $0.bookHash == hash && local.uploads[$0.id]?.batch?.id == plan.id }) { continue }
+            guard let book = library.disk.books.first(where:{$0.id == hash}) else {
+                failures.append("Original EPUB missing from device")
+                continue
+            }
+            let batch = EPUBBatch(id:plan.id,scope:plan.scope,count:plan.files.count,shelves:plan.files[hash] ?? [])
+            do {
+                try await shareBook(book,mode:"encrypted",audience:"follows",confirmed:true,batch:batch,selected:plan.recipients)
+            } catch { failures.append(book.title + " · " + error.localizedDescription) }
+        }
+        try checkContext()
+        let prepared = local.uploads.values.filter { $0.batch?.id == plan.id }
+        if prepared.count == plan.files.count { local.unfinishedCollection = nil }
+        try save()
+        status = "\(prepared.filter(\.completed).count) of \(plan.files.count) EPUBs queued. Check My shares for delivery and retries."
+        if let first = failures.first { throw AlexandriaError.invalid(status + " " + first) }
+    }
+
+    var receivedCollections: [[SocialFeedItem]] {
+        var seen = Set<String>()
+        let items = visibleFeed().filter {
+            guard $0.kind == 15, $0.encrypted, $0.author != account, $0.tag("p") == account,
+                  let hash = $0.tag("ox"), SocialGiftWrap.validHex(hash,bytes:32) else { return false }
+            return seen.insert($0.collectionID + "/" + hash).inserted
+        }
+        return Dictionary(grouping:items,by: \.collectionID).values.sorted { $0[0].at > $1[0].at }
+    }
+
+    func acceptFiles(_ items: [SocialFeedItem], cloud: Bool) async throws {
+        try checkContext()
+        if cloud && library.disk.workspace == nil { throw AlexandriaError.invalid("Connect your NStack first") }
+        var failures = 0
+        var pending = [(Book,SocialFeedItem)]()
+        var memberships = [String:Set<String>]()
+        for item in items {
+            try checkContext()
+            try Task.checkCancellation()
+            do {
+                guard let hash = item.tag("ox"), item.collectionID == items.first?.collectionID,
+                      item.tag("p") == account, item.encrypted, item.kind == 15 else { throw AlexandriaError.invalid("Wrong recipient") }
+                if let existing = library.disk.books.first(where:{$0.id == hash}) {
+                    let url = library.file(existing)
+                    let digest = try await Task.detached(priority:.utility) { try SHA256Hex.ofFile(url) }.value
+                    guard digest == hash else { throw AlexandriaError.invalid("Existing EPUB checksum mismatch") }
+                } else { try await receive(item) }
+                try checkContext()
+                guard let book = library.disk.books.first(where:{$0.id == hash}) else { throw AlexandriaError.invalid("Import failed") }
+                if cloud { pending.append((book,item)) }
+            } catch { failures += 1 }
+        }
+        try checkContext()
+        if cloud, !pending.isEmpty {
+            try library.enqueueUploads(pending.map { $0.0 },updateMetadata:false)
+            for (book,item) in pending {
+                func job() -> LibraryTransfer? {
+                    library.transfers.last { $0.bookID == book.id && $0.direction == "Upload" && $0.workspace == library.disk.workspace && $0.origin == library.disk.origin && $0.state != "Cancelled" }
+                }
+                while let state = job()?.state, ["Queued","Transferring"].contains(state), let task = library.transferTask {
+                    await task.value
+                    try checkContext()
+                    try Task.checkCancellation()
+                }
+                guard job()?.state == "Complete" else { failures += 1; continue }
+                for name in item.batch?.shelves ?? [] { memberships[name,default:[]].insert(book.id) }
+            }
+        }
+        if let first = items.first {
+            for (name,hashes) in memberships {
+                try await restoreShelf(first.collectionID,name:name,hashes:hashes)
+            }
+        }
+        status = "\(items.count - failures) of \(items.count) EPUBs " + (cloud ? "copied to your NStack" : "saved on device")
+        if failures > 0 { throw AlexandriaError.invalid(status + ". Retry after reconnecting.") }
+    }
+
+    func restoreShelf(_ collection: String, name: String, hashes: Set<String>) async throws {
+        try checkContext()
+        let key = collection + "/" + name
+        var id = local.importedShelves[key] ?? UUID().uuidString.lowercased()
+        var books = hashes
+        if let existing = config.map(collection:"shelves")[id]?.object {
+            if existing["audience"]?.object["kind"]?.string == "private", existing["deleted"] != .bool(true),
+               existing["name"]?.string == name, config.map(collection:"publications")["shelf:"+id] == nil {
+                books.formUnion(existing["books"]?.array.compactMap(\.string) ?? [])
+            } else { id = UUID().uuidString.lowercased() }
+        }
+        local.importedShelves[key] = id
+        try await saveShelf(name:name,audience:"private",id:id,bookIDs:books)
     }
 }

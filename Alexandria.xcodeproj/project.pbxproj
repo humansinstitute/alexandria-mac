@@ -511,7 +511,6 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.wingmanbefree.alexandria;
 				SDKROOT = iphoneos;
-				SUPPORTS_MACCATALYST = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
@@ -552,7 +551,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 6;
-				"CURRENT_PROJECT_VERSION[sdk=macosx*]" = 18;
+				"CURRENT_PROJECT_VERSION[sdk=macosx*]" = 19;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -589,7 +588,6 @@
 					"@loader_path/Frameworks",
 				);
 				SDKROOT = iphoneos;
-				SUPPORTS_MACCATALYST = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = Alexandria;
 			};
@@ -615,7 +613,6 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.wingmanbefree.alexandria;
 				SDKROOT = iphoneos;
-				SUPPORTS_MACCATALYST = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
@@ -630,7 +627,6 @@
 					"@loader_path/Frameworks",
 				);
 				SDKROOT = iphoneos;
-				SUPPORTS_MACCATALYST = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Alexandria.app/Alexandria";
 			};
@@ -672,7 +668,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 6;
-				"CURRENT_PROJECT_VERSION[sdk=macosx*]" = 18;
+				"CURRENT_PROJECT_VERSION[sdk=macosx*]" = 19;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -716,7 +712,6 @@
 					"@loader_path/Frameworks",
 				);
 				SDKROOT = iphoneos;
-				SUPPORTS_MACCATALYST = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = Alexandria;
 			};
@@ -732,7 +727,6 @@
 					"@loader_path/Frameworks",
 				);
 				SDKROOT = iphoneos;
-				SUPPORTS_MACCATALYST = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Alexandria.app/Alexandria";
 			};

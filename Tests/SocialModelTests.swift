@@ -331,3 +331,142 @@ private actor ModelDeliveryLog {
     }
 
 }
+
+extension SocialModelTests {
+    func testInboxPagesAcrossByteCapAndTimestampTies() async throws {
+        let reader = try identity(1)
+        let social = try model(reader)
+        let boundary = try reader.sign(kind:1059,tags:[["p",reader.publicKey]],content:"fixture")
+        social.local.seen = [boundary.id]
+        var cursors = [Int]()
+        try await social.readInbox(identity:reader) { filter in
+            cursors.append(filter["until"] as? Int ?? 0)
+            return cursors.count <= 2 ? ([boundary],true) : ([],false)
+        }
+        XCTAssertEqual(cursors,[0,boundary.created_at,boundary.created_at-1])
+        XCTAssertEqual(social.local.inboxTruncated,true)
+    }
+
+    func testCollectionShelfLimitAppliesPerEPUB() {
+        func plan(_ files: [String:[String]]) -> CollectionPlan {
+            CollectionPlan(id:UUID().uuidString,scope:"library",recipients:["reader"],files:files)
+        }
+        let names = (1...100).map { "Shelf \($0)" }
+        XCTAssertNoThrow(try plan(["a":names, "b":["Extra"]]).validateFiles())
+        XCTAssertThrowsError(try plan(["a":[], "b":names + ["Extra"]]).validateFiles())
+        XCTAssertThrowsError(try plan(["a":names, "b":[" "]]).validateFiles())
+        XCTAssertThrowsError(try plan([:]).validateFiles())
+    }
+
+    func testBatchBoundsBeforeUpload() throws {
+        XCTAssertNoThrow(try EPUBBatch.validate(count:500,names:Array(repeating:String(repeating:"😀",count:40),count:100)))
+        XCTAssertThrowsError(try EPUBBatch.validate(count:501,names:[]))
+        XCTAssertThrowsError(try EPUBBatch.validate(count:1,names:Array(repeating:"A",count:101)))
+        XCTAssertThrowsError(try EPUBBatch.validate(count:1,names:[String(repeating:"😀",count:41)]))
+    }
+
+    func testAndroidBatchOfflineResumeAndPrivateShelfIsolation() async throws {
+        let a = try identity(1), b = try identity(2), c = try identity(3)
+        let sender = try model(a,workspace:true)
+        let bytes = try Data(contentsOf:XCTUnwrap(Bundle(for:Self.self).url(forResource:"pride-and-prejudice-sample",withExtension:"epub")))
+        let book = Book(id:SHA256Hex.of(bytes),title:"Fixture",authors:[])
+        sender.library.disk.books = [book]
+        try bytes.write(to:sender.library.file(book))
+        sender.local.follows = try a.sign(kind:3,tags:[["p",b.publicKey],["p",c.publicKey]],content:"")
+        let wire = [["alexandria-batch","22222222-2222-4222-8222-222222222222","library","2"],["alexandria-shelf","Weekend"]]
+        let batch = try XCTUnwrap(EPUBBatch.parse(wire))
+        sender.publishCopyOverride = { _,_,_ in throw URLError(.notConnectedToInternet) }
+        do {
+            let plan = CollectionPlan(id:batch.id,scope:batch.scope,recipients:[b.publicKey],files:[book.id:batch.shelves,String(repeating:"f",count:64):[]])
+            try await sender.sendCollection(plan)
+            XCTFail("Offline")
+        } catch { XCTAssertEqual(sender.local.uploads.count,1) }
+        let resumed = SocialModel(library:sender.library)
+        let interrupted = try XCTUnwrap(resumed.local.unfinishedCollection)
+        XCTAssertEqual(interrupted.files.count,2)
+        resumed.configSyncOverride = {}
+        resumed.followsLoaded = true
+        resumed.deferDelivery = true
+        inboxes(resumed,[a,b,c])
+        var encrypted = Data()
+        resumed.publishCopyOverride = { data,_,_ in
+            encrypted = data
+            return ("11111111-1111-4111-8111-111111111111","https://fixture.invalid/"+SHA256Hex.of(data))
+        }
+        try await resumed.resumeUploads()
+        do { try await resumed.sendCollection(interrupted); XCTFail("Missing file") }
+        catch { XCTAssertEqual(resumed.local.uploads.count,1) }
+        let queued = try await resumed.queue().items()
+        let deliveries = try XCTUnwrap(queued.first).deliveries
+        XCTAssertFalse(deliveries.contains { $0.recipient == c.publicKey })
+        let event = try XCTUnwrap(deliveries.first { $0.recipient == b.publicKey }).event
+        let rumor = try SocialGiftWrap.unwrap(event,identity:b)
+        XCTAssertEqual(rumor.tags.filter { $0.first?.hasPrefix("alexandria-") == true },wire)
+        let key = try XCTUnwrap(rumor.tag("decryption-key").flatMap(Data.init(hex:)))
+        let nonce = try XCTUnwrap(rumor.tag("decryption-nonce").flatMap(Data.init(hex:)))
+        XCTAssertEqual(try SharedEPUB.decrypt(encrypted,key:key,nonce:nonce),bytes)
+        let recipient = try model(b,workspace:true)
+        let item = received(rumor)
+        recipient.ingest(item)
+        var duplicate = item
+        duplicate.id = String(repeating:"a",count:64)
+        recipient.ingest(duplicate)
+        XCTAssertEqual(recipient.receivedCollections.first?.count,1)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FixtureProtocol.self]
+        recipient.library.transferSession = URLSession(configuration:configuration)
+        defer { recipient.library.transferSession.invalidateAndCancel(); FixtureProtocol.handler = nil }
+        let object = "33333333-3333-4333-8333-333333333333"
+        var registered = false, downloads = 0, uploads = 0
+        FixtureProtocol.handler = { request in
+            let path = request.url!.path
+            func ok(_ json: [String:Any]) throws -> (Int,Data) { (200,try JSONSerialization.data(withJSONObject:json)) }
+            if path == "/" + SHA256Hex.of(encrypted) { downloads += 1; return (200,encrypted) }
+            if path.hasSuffix("/rows") {
+                XCTAssertEqual(request.value(forHTTPHeaderField:"x-flightdeck-pg-app-npub"),b.npub)
+                if request.httpMethod == "POST" { registered = true; return try ok([:]) }
+                let row: [String:Any] = ["row_id":b.publicKey+"."+book.id,"owner_npub":b.npub,"visibility":"private","data":["v":1,"sha256":book.id,"storage_object_id":object,"size_bytes":bytes.count,"title":"Fixture","authors":["Author"]]]
+                return try ok(["rows":registered ? [row] : []])
+            }
+            if path.hasSuffix("/prepare") { return try ok(["object_id":object,"upload_url":"https://fixture.invalid/blob","is_public":false]) }
+            if path == "/blob" { uploads += 1; return try ok([:]) }
+            return try ok(["object_id":object,"sha256_hex":book.id,"size_bytes":bytes.count,"completed_at":"2026-01-01T00:00:00.000Z"])
+        }
+        try await recipient.acceptFiles([item],cloud:false)
+        XCTAssertFalse(registered)
+        try await recipient.saveShelf(name:"Weekend",audience:"private")
+        for _ in 0..<2 { try await recipient.acceptFiles([item],cloud:true) }
+        XCTAssertTrue(registered)
+        XCTAssertEqual(downloads,1)
+        XCTAssertEqual(uploads,1)
+        XCTAssertEqual(recipient.config.map(collection:"shelves").count,2)
+        recipient.ingest(.init(id:"delete",author:a.publicKey,kind:5,tags:[["e",item.id],["e",duplicate.id]],content:"",at:item.at,encrypted:true))
+        XCTAssertTrue(recipient.receivedCollections.isEmpty)
+        XCTAssertEqual(try Data(contentsOf:recipient.library.file(book)),bytes)
+        XCTAssertEqual(recipient.config.map(collection:"shelves").count,2)
+    }
+}
+
+extension SocialModelTests {
+    func testLegacyFileBehindFullPageOfSeenEvents() async throws {
+        let reader = try identity(1), author = try identity(2)
+        let social = try model(reader)
+        let hash = String(repeating:"a",count:64)
+        let template = try SocialEvents.privateFile(recipient:reader.publicKey,url:"https://fixture.invalid/"+hash,keyHex:hash,nonceHex:String(hash.prefix(24)),cipherSHA:hash,plainSHA:hash,size:3,book:SocialBook(title:"Legacy",authors:[],isbn:nil))
+        let legacy = try SocialGiftWrap.wrap(template:template,author:author,recipient:reader.publicKey)
+        let page = (0..<500).map { index in
+            NostrEvent(id:String(index),pubkey:author.publicKey,created_at:legacy.created_at+index+1,kind:1059,tags:[],content:"seen",sig:"")
+        }
+        social.local.seen = page.map(\.id)
+        try await social.readInbox(identity:reader) { filter in
+            if let until = filter["until"] as? Int {
+                XCTAssertEqual(until,legacy.created_at+1)
+                return ([page[0],legacy],false)
+            }
+            return (page,true)
+        }
+        XCTAssertEqual(social.receivedCollections.count,1)
+        XCTAssertNil(social.receivedCollections.first?.first?.batch)
+        XCTAssertEqual(social.receivedCollections.first?.first?.title,"Legacy")
+    }
+}

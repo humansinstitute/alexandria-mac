@@ -25,6 +25,9 @@ public actor SocialRelay {
     try await send(["AUTH",auth.jsonObject],to:socket); return auth.id
   }
   public func query(relay: String, filter: [String: Any], identity: Identity? = nil, timeout: Double = 12) async throws -> [NostrEvent] {
+    try await queryPage(relay:relay,filter:filter,identity:identity,timeout:timeout).events
+  }
+  func queryPage(relay: String, filter: [String:Any], identity: Identity?, timeout: Double = 12) async throws -> (events:[NostrEvent], capped:Bool) {
     let socket = try socket(relay); defer { socket.cancel(with:.normalClosure,reason:nil) }
     let deadline = Task { try? await Task.sleep(nanoseconds:UInt64(max(1,min(timeout,30)) * 1_000_000_000)); socket.cancel(with:.goingAway,reason:nil) }; defer { deadline.cancel() }
     let subscription = UUID().uuidString
@@ -37,11 +40,11 @@ public actor SocialRelay {
       if f.first as? String == "OK", f.count >= 4, f[1] as? String == pendingAuth {
         guard f[2] as? Bool == true else { throw AlexandriaError.invalid("Relay authentication refused.") }; pendingAuth = nil; try await send(["REQ",subscription,bounded],to:socket); continue
       }
-      if f.first as? String == "EOSE", f.count >= 2, f[1] as? String == subscription { return events }
+      if f.first as? String == "EOSE", f.count >= 2, f[1] as? String == subscription { return (events,events.count >= 500) }
       if f.first as? String == "CLOSED", f.count >= 3, f[1] as? String == subscription { if String(describing:f[2]).hasPrefix("auth-required:"), pendingAuth != nil { continue }; throw AlexandriaError.invalid(String(describing:f[2]).prefix(200).description) }
       guard f.first as? String == "EVENT", f.count == 3, f[1] as? String == subscription, JSONSerialization.isValidJSONObject(f[2]) else { continue }
       let data = try JSONSerialization.data(withJSONObject:f[2]); bytes += data.count
-      guard bytes <= 8 * 1024 * 1024, events.count < 500 else { return events }
+      guard bytes <= 8 * 1024 * 1024, events.count < 500 else { return (events,true) }
       guard let event = try? JSONDecoder().decode(NostrEvent.self,from:data), Identity.verify(event), Self.matches(event,filter:bounded), !events.contains(where:{$0.id == event.id}) else { continue }; events.append(event)
     }
     throw AlexandriaError.invalid("Relay exceeded query frame limit.")

@@ -48,12 +48,12 @@ struct SharedEPUB {
         return try AES.GCM.open(box,using:SymmetricKey(data:key))
     }
 
-    func download(progress: @escaping (Double) -> Void = { _ in }) async throws -> Data {
+    func download(session: URLSession = Tower.session, progress: @escaping (Double) -> Void = { _ in }) async throws -> Data {
         guard (1...Self.maximumSize).contains(size), plaintextHash.count == 64 else { throw AlexandriaError.invalid("Invalid shared file size or hash") }
         let expected = ciphertextHash ?? plaintextHash
         _ = try Self.blobURL(url.absoluteString, hash: expected)
         var request = URLRequest(url: url); request.timeoutInterval = 60
-        let (stream, response) = try await Tower.session.bytes(for: request)
+        let (stream, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse, response.statusCode == 200 else { throw AlexandriaError.invalid("Shared file unavailable or revoked") }
         let maximum = size + (key == nil ? 0 : 16)
         guard response.expectedContentLength <= maximum else { throw AlexandriaError.invalid("Shared download is larger than announced") }

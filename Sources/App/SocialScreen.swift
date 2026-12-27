@@ -22,7 +22,11 @@ struct SocialScreen: View {
                     Text(social.status).font(.caption).foregroundStyle(.secondary)
                     Button("Refresh and retry deliveries") { social.run { try await social.refresh() } }.disabled(social.busy)
                 }
-                if tab == "Activity" || tab == "Inbox" { feed }
+                if tab == "Activity" || tab == "Inbox" {
+                    NavigationLink("Send a private collection") { CollectionComposer(social:social) }
+                    NavigationLink("Shared with me") { ReceivedCollections(social:social) }
+                    feed
+                }
                 if tab == "My shares" { shares }
                 if tab == "People" { people }
                 if tab == "Sharing" { settings }
@@ -385,5 +389,165 @@ struct SocialRecoveryScreen: View {
             Button("Archive, then start empty sharing queue",role:.destructive) { do { try social.recoverSharing() } catch { social.error = error.localizedDescription } }
         } message: { Text("All three original files are copied and verified first. Existing queued publications will not be replayed. Library and personal reading data are preserved.") }
         .alert("Sharing recovery",isPresented:Binding(get:{social.error != nil},set:{if !$0 {social.error = nil}})) {Button("OK"){social.error = nil}} message:{Text(social.error ?? "")}
+    }
+}
+
+private struct CollectionComposer: View {
+    @ObservedObject var social: SocialModel
+    @State private var scope = "book"
+    @State private var source = ""
+    @State private var selected = Set<String>()
+    @State private var search = ""
+    @State private var loadPictures = false
+    @State private var profiles = [String:Profile]()
+    @State private var review = false
+
+    struct Profile: Decodable {
+        var display_name: String?
+        var name: String?
+        var picture: String?
+    }
+
+    var shelves: [(id:String,name:String,books:Set<String>)] {
+        social.config.map(collection:"shelves").compactMap { id,value in
+            guard value.object["deleted"] != .bool(true), let name = value.object["name"]?.string else { return nil }
+            return (id,name,Set(value.object["books"]?.array.compactMap(\.string) ?? []))
+        }.sorted { $0.1 < $1.1 }
+    }
+    var books: [Book] {
+        let shelf = shelves.first { $0.id == source }
+        var seen = Set<String>()
+        return social.library.disk.books.filter {
+            seen.insert($0.id).inserted && (scope == "library" || (scope == "book" ? $0.id == source : shelf?.books.contains($0.id) == true))
+        }
+    }
+    func name(_ key: String) -> String {
+        profiles[key]?.display_name ?? profiles[key]?.name ?? social.discoveredReaders.first(where:{$0.id == key})?.name ?? "Reader"
+    }
+    var people: [String] {
+        Set(social.follows).filter {
+            $0 != social.account && (search.isEmpty || name($0).localizedCaseInsensitiveContains(search) || $0.localizedCaseInsensitiveContains(search))
+        }.sorted { name($0) < name($1) }
+    }
+
+    var body: some View {
+        Form {
+            if let plan = social.local.unfinishedCollection {
+                Section("Interrupted collection") {
+                    Text("\(plan.files.count) EPUBs · Original recipients")
+                    ForEach(plan.recipients.sorted(),id:\.self) { Text($0).font(.caption.monospaced()) }
+                    Button("Resume unprepared files") { social.run { try await social.sendCollection(plan) } }
+                    Button("Forget unprepared files",role:.destructive) {
+                        social.run { social.local.unfinishedCollection = nil; try social.save() }
+                    }
+                    Text("Already prepared files remain in My shares.")
+                }.disabled(social.busy)
+            }
+            Section("One-time private share") {
+                Picker("Send",selection:$scope) {
+                    Text("Book").tag("book")
+                    Text("Shelf").tag("shelf")
+                    Text("Whole library").tag("library")
+                }.onChange(of:scope) { source = "" }
+                if scope != "library" {
+                    Picker("Choose",selection:$source) {
+                        Text("Select…").tag("")
+                        if scope == "book" {
+                            ForEach(social.library.disk.books) { Text($0.title).tag($0.id) }
+                        } else {
+                            ForEach(shelves,id:\.id) { Text($0.name).tag($0.id) }
+                        }
+                    }
+                }
+                Text("Includes EPUB files" + (scope == "book" ? "" : " and shelf names") + ". Notes, reading progress and future changes stay private.")
+            }
+            Section("Follows · \(selected.count) selected") {
+                TextField("Search name or public key",text:$search)
+                Toggle("Load profile photos",isOn:$loadPictures)
+                Text("Photo hosts can see your IP address when pictures load.").font(.caption)
+                if !social.followsLoaded { Text("Refresh Social to verify your follows before sending.") }
+                ForEach(people,id:\.self) { key in
+                    Button {
+                        if !selected.insert(key).inserted { selected.remove(key) }
+                    } label: {
+                        HStack {
+                            let url = profiles[key]?.picture.flatMap(URL.init(string:))
+                            AsyncImage(url:loadPictures && url?.scheme == "https" && url?.user == nil && url?.password == nil ? url : nil) { phase in
+                                if let image = phase.image { image.resizable().scaledToFill() }
+                                else { Image(systemName:"person.circle.fill").font(.title) }
+                            }.frame(width:36,height:36).clipShape(Circle())
+                            VStack(alignment:.leading) {
+                                Text(name(key))
+                                Text(key).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                            }
+                            Spacer()
+                            Image(systemName:selected.contains(key) ? "checkmark.circle.fill" : "circle")
+                        }
+                    }
+                }
+            }
+            Text(social.status)
+            Button("Review \(books.count) EPUBs") { review = true }
+                .disabled(social.local.unfinishedCollection != nil || books.isEmpty || selected.isEmpty || social.busy || !social.followsLoaded)
+        }
+        .navigationTitle("Private share")
+        .confirmationDialog("Confirm redistribution",isPresented:$review,titleVisibility:.visible) {
+            Button("I have permission · Send \(books.count) EPUBs") { send() }
+        } message: {
+            Text("Recipients can keep permanent copies. Send to " + selected.sorted().map { name($0) + " (" + $0.prefix(12) + ")" }.joined(separator:", "))
+        }
+        .task {
+            guard !social.follows.isEmpty,
+                  let events = try? await social.query(["kinds":[0],"authors":social.follows,"limit":500]),
+                  (try? social.checkContext()) != nil else { return }
+            for event in events.sorted(by:{$0.created_at < $1.created_at}) where event.kind == 0 && social.follows.contains(event.pubkey) && event.content.utf8.count <= 16384 && Identity.verify(event) {
+                profiles[event.pubkey] = try? JSONDecoder().decode(Profile.self,from:Data(event.content.utf8))
+            }
+        }
+    }
+
+    func send() {
+        let snapshot = books, recipients = selected, id = UUID().uuidString.lowercased()
+        let memberships = shelves.filter { scope == "library" || (scope == "shelf" && $0.id == source) }
+        let kind = scope
+        social.run {
+            var files = [String:[String]]()
+            for book in snapshot {
+                files[book.id] = Array(Set(memberships.filter { $0.books.contains(book.id) }.map(\.name))).sorted()
+            }
+            try await social.sendCollection(CollectionPlan(id:id,scope:kind,recipients:recipients,files:files))
+        }
+    }
+}
+
+private struct ReceivedCollections: View {
+    @ObservedObject var social: SocialModel
+    var body: some View {
+        List {
+            Text(social.status)
+            if social.local.inboxTruncated == true {
+                Text("Inbox limit reached. Older shares may be missing. Ask the sender to resend missing files in smaller batches.").foregroundStyle(.orange)
+            }
+            if social.receivedCollections.isEmpty { Text("Set up your inbox and refresh Social to receive private EPUBs.") }
+            ForEach(social.receivedCollections,id:\.[0].collectionID) { items in
+                let first = items[0]
+                Section(first.batch?.scope.capitalized ?? "Book") {
+                    Text("From " + first.author).font(.caption).textSelection(.enabled)
+                    Text("\(items.count) of \(first.batch?.count ?? 1) received")
+                    if let count = first.batch?.count, count != items.count {
+                        Text("Incomplete collection. Refresh to check for missing files.").foregroundStyle(.orange)
+                    }
+                    ForEach(items) { item in
+                        VStack(alignment:.leading) {
+                            Text(item.title)
+                            Text(item.batch?.shelves.joined(separator:", ") ?? "").font(.caption)
+                        }
+                    }
+                    Button("Save to device") { social.run { try await social.acceptFiles(items,cloud:false) } }
+                    Button("Copy to my NStack") { social.run { try await social.acceptFiles(items,cloud:true) } }
+                    Text("Copy saves the available books locally and uploads independent private copies with their shelves. Retry when more arrive.").font(.caption)
+                }.disabled(social.busy)
+            }
+        }.navigationTitle("Shared with me")
     }
 }

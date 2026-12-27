@@ -27,3 +27,13 @@ The application remains HTTPS-only for Tower. Android Amber intents and shared F
 Library manifests use the Android schema and bounds. Drive `file_id` imports use current file metadata and the channel-ACL file-object route, rechecking the queued hash/object/size before download; raw object manifests use storage ACLs. Legacy browsing uses paginated scopes/channels and Drive tree endpoints with channel/parent filtering, bounded recursion and no raw S3 listing.
 
 Current source contracts were also checked against local NStack typed routes and the latest local Wingman architecture v7 nested scene. No backend routes, SQL authority, namespace ACL expansion or service deployments are introduced by this client.
+
+### One-time private collections
+
+Social → Send a private collection freezes selected follows and the current local EPUBs. Each distinct SHA-256 is sent as a separate encrypted kind 15 with the same file transport as a single private EPUB. Inside each rumor, `["alexandria-batch", lowercaseUUID, "book" | "shelf" | "library", decimalCount]` identifies the snapshot. Each included membership adds `["alexandria-shelf", name]`. No reading state or source shelf identifiers travel with the file. Clients without collection support can still read individual EPUBs.
+
+Shared with me groups by account, workspace, sender and batch, deduplicating by plaintext SHA-256. Legacy files appear individually. Save to device uses the ordinary verified importer. Copy to my NStack also registers independent private storage under the current identity and recreates the received memberships on private shelves. Retry after more files arrive. Shelf names are the only membership identifiers in this format, so identically named source shelves in one batch combine. Revocation cannot recall saved copies.
+
+Mac sends at most 500 local EPUBs and 100 nonblank shelf names per EPUB. Names are limited to 80 UTF-16 units. Interrupted sends retain their original recipients, hashes and memberships. Resume unprepared files in the collection composer and retry individual prepared uploads in My shares. NStack copies use the durable library transfer queue. Reopen Shared with me and repeat Copy after an interrupted transfer to reconcile shelf membership.
+
+Inbox refresh follows inclusive timestamp boundaries across up to 24 pages per relay, including responses cut short by the byte limit. A saturated timestamp, paging limit or feed eviction raises a warning in Shared with me. The shared feed retains at most 1,000 entries and 8 MiB. Profile photos are off until explicitly enabled in the composer.
