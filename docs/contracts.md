@@ -37,3 +37,11 @@ Shared with me groups by account, workspace, sender and batch, deduplicating by 
 Mac sends at most 500 local EPUBs and 100 nonblank shelf names per EPUB. Names are limited to 80 UTF-16 units. Interrupted sends retain their original recipients, hashes and memberships. Resume unprepared files in the collection composer and retry individual prepared uploads in My shares. NStack copies use the durable library transfer queue. Reopen Shared with me and repeat Copy after an interrupted transfer to reconcile shelf membership.
 
 Inbox refresh follows inclusive timestamp boundaries across up to 24 pages per relay, including responses cut short by the byte limit. A saturated timestamp, paging limit or feed eviction raises a warning in Shared with me. The shared feed retains at most 1,000 entries and 8 MiB. Profile photos are off until explicitly enabled in the composer.
+
+## People and private sharing
+
+Opening Social → People reads the signed follow list and public kind 0 metadata from configured relays. It does not sync private settings, retry deliveries, publish a follow or fetch profile pictures. Relays can see which keys are requested. Verified names are cached locally per identity, origin and workspace. Names are self-reported. Compare the full public key before sending.
+
+Use Create a private group or open an existing group, search follows by name, npub or hex, and add or remove members before saving. Group edits grant no library access.
+
+Connect NStack and refresh Social before sending. Choose Share library privately on a reader, check the single recipient and scope, then review and confirm redistribution rights. Whole library includes current local EPUBs and their shelf names. Empty shelves, remote-only files, notes, progress and future updates are excluded. The same private collection transport and limits apply on iPhone, iPad and Mac Catalyst.

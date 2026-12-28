@@ -470,3 +470,77 @@ extension SocialModelTests {
         XCTAssertEqual(social.receivedCollections.first?.first?.title,"Legacy")
     }
 }
+
+extension SocialModelTests {
+    func testPeopleReadOnlySearchAndOfflineIsolation() async throws {
+        let owner = try identity(1), first = try identity(2), second = try identity(3)
+        let social = try model(owner)
+        social.followsLoaded = false
+        let list = try owner.sign(kind:3,tags:[first,second,first,owner].map { ["p",$0.publicKey] },content:"")
+        let profile = try first.sign(kind:0,tags:[],content:#"{"display_name":"  Sam ","name":"other"}"#)
+        let fallback = try second.sign(kind:0,tags:[],content:#"{"display_name":"\u202e","name":"Sam"}"#)
+        social.queryOverride = { filter in
+            (filter["kinds"] as? [Int]) == [3] ? [list] : [profile,fallback]
+        }
+        await social.loadPeople()
+        XCTAssertFalse(social.followsLoaded)
+        XCTAssertEqual(social.matchingFollows("sa"),[first.publicKey,second.publicKey].sorted())
+        XCTAssertEqual(social.matchingFollows(first.npub),[first.publicKey])
+        let offline = SocialModel(library:social.library)
+        XCTAssertEqual(offline.readerName(first.publicKey),"Sam")
+        social.library.identity = second
+        XCTAssertTrue(SocialModel(library:social.library).local.profiles.isEmpty)
+    }
+}
+
+extension SocialModelTests {
+    func testProfileOrderingScopeAndMissingMetadata() async throws {
+        let owner = try identity(1), reader = try identity(2), outsider = try identity(3)
+        let social = try model(owner,workspace:true)
+        social.local.pendingFollows = [reader.publicKey,"invalid"]
+        let recent = try reader.sign(kind:0,tags:[],content:#"{"name":"Current"}"#,time:20)
+        let old = try reader.sign(kind:0,tags:[],content:#"{"name":"Old"}"#,time:10)
+        let malformed = try reader.sign(kind:0,tags:[],content:"invalid",time:30)
+        let unrelated = try outsider.sign(kind:0,tags:[],content:#"{"name":"Other"}"#)
+        social.queryOverride = { filter in
+            XCTAssertEqual(filter["authors"] as? [String],[reader.publicKey])
+            return [recent,old,unrelated,malformed]
+        }
+        await social.loadPeople()
+        XCTAssertEqual(social.readerName(reader.publicKey),"Current")
+        XCTAssertNil(social.local.profiles[outsider.publicKey])
+        social.queryOverride = { _ in [old] }
+        await social.loadPeople()
+        XCTAssertEqual(social.readerName(reader.publicKey),"Current")
+        social.library.disk.workspace = nil
+        let offline = SocialModel(library:social.library)
+        XCTAssertEqual(offline.readerName(reader.publicKey),"Unnamed reader")
+        XCTAssertTrue(offline.matchingFollows("").isEmpty)
+    }
+}
+
+extension SocialModelTests {
+    func testPeople905FollowsAfterMiddleBatchFailure() async throws {
+        let owner = try identity(1), last = try identity(2)
+        let social = try model(owner,workspace:true)
+        let keys = (1...904).map { String(format:"%064d",$0) } + [last.publicKey]
+        social.local.follows = try owner.sign(kind:3,tags:keys.map { ["p",$0] },content:"")
+        let profile = try last.sign(kind:0,tags:[],content:#"{"name":"Last reader"}"#)
+        var batches = [[String]]()
+        social.queryOverride = { filter in
+            XCTAssertEqual(filter["kinds"] as? [Int],[0])
+            let authors = try XCTUnwrap(filter["authors"] as? [String])
+            batches.append(authors)
+            if batches.count == 3 { throw URLError(.timedOut) }
+            return authors.contains(last.publicKey) ? [profile] : []
+        }
+
+        await social.loadPeople()
+
+        XCTAssertEqual(batches.map(\.count),[200,200,200,200,105])
+        XCTAssertEqual(batches.last?.last,last.publicKey)
+        XCTAssertEqual(social.matchingFollows("").count,905)
+        XCTAssertEqual(social.matchingFollows("Last reader"),[last.publicKey])
+        XCTAssertEqual(social.matchingFollows(last.npub),[last.publicKey])
+    }
+}

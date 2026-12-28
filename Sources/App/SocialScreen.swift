@@ -4,6 +4,7 @@ struct SocialScreen: View {
     @StateObject private var social: SocialModel
     @ObservedObject var model: LibraryModel
     @State private var tab = "Activity"
+    @State private var followSearch = ""
     @State private var followKey = ""
     @State private var groupName = ""
     @State private var groupMembers = ""
@@ -13,26 +14,33 @@ struct SocialScreen: View {
     @State private var readerSearch = ""
     init(model: LibraryModel) { self.model = model; _social = StateObject(wrappedValue:SocialModel.shared(library:model)) }
     var body: some View {
-        List {
-            if model.identity == nil { ContentUnavailableView("Your own identity",systemImage:"person.crop.circle",description:Text("Create or import your own identity in Settings. Family members must never share a secret key.")) }
-            else {
-                if social.outbox == nil { Section("Sharing recovery required") { Text("Saved sharing data has been preserved. Outgoing publication is disabled."); NavigationLink("Recover sharing safely") { SocialRecoveryScreen(social:social) } } }
-                Section {
-                    Picker("Social",selection:$tab) { ForEach(["Activity","Inbox","My shares","People","Sharing"],id:\.self) { Text($0) } }.pickerStyle(.menu).accessibilityIdentifier("socialSection")
-                    Text(social.status).font(.caption).foregroundStyle(.secondary)
-                    Button("Refresh and retry deliveries") { social.run { try await social.refresh() } }.disabled(social.busy)
+        ScrollViewReader { proxy in
+            List {
+                if model.identity == nil { ContentUnavailableView("Your own identity",systemImage:"person.crop.circle",description:Text("Create or import your own identity in Settings. Family members must never share a secret key.")) }
+                else {
+                    if social.outbox == nil { Section("Sharing recovery required") { Text("Saved sharing data has been preserved. Outgoing publication is disabled."); NavigationLink("Recover sharing safely") { SocialRecoveryScreen(social:social) } } }
+                    Section {
+                        Picker("Social",selection:$tab) { ForEach(["Activity","Inbox","My shares","People","Sharing"],id:\.self) { Text($0) } }.pickerStyle(.menu).accessibilityIdentifier("socialSection")
+                        Text(social.status).font(.caption).foregroundStyle(.secondary)
+                        Button("Refresh and retry deliveries") { social.run { try await social.refresh(); if tab == "People" { await social.loadPeople() } } }.disabled(social.busy)
+                    }
+                    if tab == "Activity" || tab == "Inbox" {
+                        NavigationLink("Send a private collection") { CollectionComposer(social:social) }
+                        NavigationLink("Shared with me") { ReceivedCollections(social:social) }
+                        feed
+                    }
+                    if tab == "My shares" { shares }
+                    if tab == "People" {
+                        people(proxy)
+                    }
+                    if tab == "Sharing" { settings }
                 }
-                if tab == "Activity" || tab == "Inbox" {
-                    NavigationLink("Send a private collection") { CollectionComposer(social:social) }
-                    NavigationLink("Shared with me") { ReceivedCollections(social:social) }
-                    feed
-                }
-                if tab == "My shares" { shares }
-                if tab == "People" { people }
-                if tab == "Sharing" { settings }
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .navigationTitle("Social")
+        .navigationBarTitleDisplayMode(tab == "People" ? .inline : .automatic)
+        .task(id:tab) { if tab == "People" { await social.loadPeople() } }
         .overlay { if social.busy { ProgressView().padding().background(.regularMaterial,in:RoundedRectangle(cornerRadius:12)) } }
         .alert("Sharing",isPresented:Binding(get:{social.error != nil},set:{if !$0 { social.error = nil }})) { Button("OK") { social.error = nil } } message: { Text(social.error ?? "") }
         .onAppear { relayText = social.local.relays.joined(separator:"\n"); discoverable = social.config.fields["settings"]?.object["value"]?.object["discoverable"] == .bool(true); discoveryName = social.config.fields["settings"]?.object["value"]?.object["discoveryName"]?.string ?? "" }
@@ -102,7 +110,55 @@ struct SocialScreen: View {
             if social.outboxItems.isEmpty { Text("No queued delivery on this device") }
         }
     }
-    @ViewBuilder var people: some View {
+    @ViewBuilder func people(_ proxy: ScrollViewProxy) -> some View {
+        Section {
+            DisclosureGroup("Follow by public key") {
+                TextField("Reader npub",text:$followKey).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("Follow") {
+                    social.run {
+                        try await social.follow(followKey,enabled:true)
+                        followKey = ""
+                        await social.loadPeople()
+                    }
+                }.disabled(followKey.isEmpty || social.busy || !social.followsLoaded)
+            }
+            DisclosureGroup("Create a private group") {
+                Text("Only you can see group membership. Adding someone sends nothing.").font(.caption)
+                TextField("Group name",text:$groupName)
+                GroupSearch(social:social,members:$groupMembers,proxy:proxy)
+                DisclosureGroup("Enter public keys manually") {
+                    TextField("Members’ npubs, separated by spaces",text:$groupMembers,axis:.vertical)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+                Button("Create encrypted group") { social.run { try await social.saveGroup(name:groupName,members:groupMembers) } }
+            }
+            ForEach(social.local.groups) { group in NavigationLink { SocialGroupEditScreen(group:group,social:social) } label: { VStack(alignment:.leading) { Text(group.name); Text("\(group.members.count) members").font(.caption) } } }
+        }
+        Section("People I follow · \(social.follows.count)") {
+            TextField("Search follows by name or public key",text:$followSearch)
+                .autocorrectionDisabled().textInputAutocapitalization(.never)
+            if !social.followsLoaded {
+                Text("Refresh Social to verify follows before editing or sending.").font(.caption)
+            }
+            let matches = social.matchingFollows(followSearch)
+            if matches.isEmpty {
+                Text(followSearch.isEmpty ? "No follows available yet" : "No matching follows").foregroundStyle(.secondary)
+            }
+            ForEach(matches,id:\.self) { key in
+                NavigationLink {
+                    CollectionComposer(social:social,recipient:key)
+                } label: {
+                    FollowLabel(social:social,key:key,action:"Share library privately…")
+                }
+                .accessibilityIdentifier("shareWithReader")
+                .swipeActions(allowsFullSwipe:false) {
+                    Button("Unfollow",role:.destructive) { social.run { try await social.follow(key,enabled:false) } }
+                }
+                .contextMenu {
+                    Button("Unfollow",role:.destructive) { social.run { try await social.follow(key,enabled:false) } }
+                }
+            }
+        }
         Section("Find opted-in readers") {
             TextField("Filter discovered readers by name or public identity",text:$readerSearch).textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Find opted-in readers on my relays") { social.run { try await social.discoverReaders() } }
@@ -110,20 +166,6 @@ struct SocialScreen: View {
             ForEach(social.discoveredReaders.filter{readerSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(readerSearch) || (NostrKeys.npub(publicKeyHex:$0.id) ?? $0.id).localizedCaseInsensitiveContains(readerSearch)}) { reader in
                 VStack(alignment:.leading) { Text(reader.name).font(.headline); Text(NostrKeys.npub(publicKeyHex:reader.id) ?? reader.id).font(.caption).textSelection(.enabled); Button("Follow reader") { social.run { if !social.followsLoaded { try await social.refresh() }; try await social.follow(reader.id,enabled:true) } } }
             }
-        }
-        Section("People I follow") {
-            TextField("Reader npub",text:$followKey).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button("Follow") { social.run { try await social.follow(followKey,enabled:true) } }
-            ForEach(social.follows,id:\.self) { key in
-                HStack { Text(NostrKeys.npub(publicKeyHex:key) ?? key).font(.caption).lineLimit(2); Spacer(); Button("Unfollow") { social.run { try await social.follow(key,enabled:false) } } }
-            }
-        }
-        Section("Private groups") {
-            Text("Group names and membership are encrypted to your own identity. Members are not notified; only explicit shares deliver content.").font(.caption)
-            TextField("Group name",text:$groupName)
-            TextField("Members' npubs, separated by spaces",text:$groupMembers,axis:.vertical).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button("Create encrypted group") { social.run { try await social.saveGroup(name:groupName,members:groupMembers) } }
-            ForEach(social.local.groups) { group in NavigationLink { SocialGroupEditScreen(group:group,social:social) } label: { VStack(alignment:.leading) { Text(group.name); Text("\(group.members.count) members").font(.caption) } } }
         }
     }
     @ViewBuilder var settings: some View {
@@ -323,12 +365,18 @@ struct SocialGroupEditScreen: View {
     @State private var name = ""
     @State private var members = ""
     var body: some View {
-        Form {
-            TextField("Group name",text:$name)
-            TextField("Public member identities",text:$members,axis:.vertical).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Text("Removing a member prevents queued content and future deliveries to them. It cannot recall anything they already received.").font(.caption)
-            Button("Save group changes") { social.run { try await social.saveGroup(name:name,members:members,existing:group) } }
-            Button("Delete group",role:.destructive) { social.run { try await social.deleteGroup(group) } }
+        ScrollViewReader { proxy in
+            Form {
+                TextField("Group name",text:$name)
+                GroupSearch(social:social,members:$members,proxy:proxy)
+                DisclosureGroup("Edit public keys manually") {
+                    TextField("Public member identities",text:$members,axis:.vertical)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+                Text("Removing a member prevents queued content and future deliveries to them. It cannot recall anything they already received.").font(.caption)
+                Button("Save group changes") { social.run { try await social.saveGroup(name:name,members:members,existing:group) } }
+                Button("Delete group",role:.destructive) { social.run { try await social.deleteGroup(group) } }
+            }.scrollDismissesKeyboard(.interactively)
         }.navigationTitle("Edit group")
         .onAppear { name = group.name; members = group.members.map{NostrKeys.npub(publicKeyHex:$0) ?? $0}.joined(separator:"\n") }
         .alert("Group",isPresented:Binding(get:{social.error != nil},set:{if !$0 { social.error = nil }})) { Button("OK"){social.error = nil} } message:{Text(social.error ?? "")}
@@ -401,6 +449,7 @@ private struct CollectionComposer: View {
     @State private var loadPictures = false
     @State private var profiles = [String:Profile]()
     @State private var review = false
+    @State private var pendingPlan: CollectionPlan?
 
     struct Profile: Decodable {
         var display_name: String?
@@ -421,18 +470,21 @@ private struct CollectionComposer: View {
             seen.insert($0.id).inserted && (scope == "library" || (scope == "book" ? $0.id == source : shelf?.books.contains($0.id) == true))
         }
     }
-    func name(_ key: String) -> String {
-        profiles[key]?.display_name ?? profiles[key]?.name ?? social.discoveredReaders.first(where:{$0.id == key})?.name ?? "Reader"
+    let recipient: String?
+    init(social: SocialModel, recipient: String? = nil) {
+        self.social = social
+        self.recipient = recipient
+        _scope = State(initialValue:recipient == nil ? "book" : "library")
+        _selected = State(initialValue:recipient.map { Set([$0]) } ?? [])
     }
-    var people: [String] {
-        Set(social.follows).filter {
-            $0 != social.account && (search.isEmpty || name($0).localizedCaseInsensitiveContains(search) || $0.localizedCaseInsensitiveContains(search))
-        }.sorted { name($0) < name($1) }
-    }
+    func name(_ key: String) -> String { social.readerName(key) }
+    var people: [String] { social.matchingFollows(search) }
 
     var body: some View {
         Form {
-            if let plan = social.local.unfinishedCollection {
+            if recipient != nil && social.local.unfinishedCollection != nil {
+                Text("Finish or forget the interrupted share in Send a private collection first.")
+            } else if let plan = social.local.unfinishedCollection {
                 Section("Interrupted collection") {
                     Text("\(plan.files.count) EPUBs · Original recipients")
                     ForEach(plan.recipients.sorted(),id:\.self) { Text($0).font(.caption.monospaced()) }
@@ -461,43 +513,57 @@ private struct CollectionComposer: View {
                 }
                 Text("Includes EPUB files" + (scope == "book" ? "" : " and shelf names") + ". Notes, reading progress and future changes stay private.")
             }
-            Section("Follows · \(selected.count) selected") {
-                TextField("Search name or public key",text:$search)
-                Toggle("Load profile photos",isOn:$loadPictures)
-                Text("Photo hosts can see your IP address when pictures load.").font(.caption)
-                if !social.followsLoaded { Text("Refresh Social to verify your follows before sending.") }
-                ForEach(people,id:\.self) { key in
-                    Button {
-                        if !selected.insert(key).inserted { selected.remove(key) }
-                    } label: {
-                        HStack {
-                            let url = profiles[key]?.picture.flatMap(URL.init(string:))
-                            AsyncImage(url:loadPictures && url?.scheme == "https" && url?.user == nil && url?.password == nil ? url : nil) { phase in
-                                if let image = phase.image { image.resizable().scaledToFill() }
-                                else { Image(systemName:"person.circle.fill").font(.title) }
-                            }.frame(width:36,height:36).clipShape(Circle())
-                            VStack(alignment:.leading) {
-                                Text(name(key))
-                                Text(key).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+            if let recipient {
+                Section("Only this reader") {
+                    FollowLabel(social:social,key:recipient,action:"")
+                    Text(NostrKeys.npub(publicKeyHex:recipient) ?? recipient).font(.caption.monospaced()).textSelection(.enabled)
+                    if !social.followsLoaded { Text("Refresh Social before sending.") }
+                    if social.library.disk.workspace == nil { Text("Connect NStack before sending.") }
+                }
+            } else {
+                Section("Follows · \(selected.count) selected") {
+                    TextField("Search name or public key",text:$search)
+                    Toggle("Load profile photos",isOn:$loadPictures)
+                    Text("Photo hosts can see your IP address when pictures load.").font(.caption)
+                    if !social.followsLoaded { Text("Refresh Social to verify your follows before sending.") }
+                    ForEach(people,id:\.self) { key in
+                        Button {
+                            if !selected.insert(key).inserted { selected.remove(key) }
+                        } label: {
+                            HStack {
+                                let url = profiles[key]?.picture.flatMap(URL.init(string:))
+                                AsyncImage(url:loadPictures && url?.scheme == "https" && url?.user == nil && url?.password == nil ? url : nil) { phase in
+                                    if let image = phase.image { image.resizable().scaledToFill() }
+                                    else { Image(systemName:"person.circle.fill").font(.title) }
+                                }.frame(width:36,height:36).clipShape(Circle())
+                                VStack(alignment:.leading) {
+                                    Text(name(key))
+                                    Text(key).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer()
+                                Image(systemName:selected.contains(key) ? "checkmark.circle.fill" : "circle")
                             }
-                            Spacer()
-                            Image(systemName:selected.contains(key) ? "checkmark.circle.fill" : "circle")
                         }
                     }
                 }
             }
             Text(social.status)
-            Button("Review \(books.count) EPUBs") { review = true }
-                .disabled(social.local.unfinishedCollection != nil || books.isEmpty || selected.isEmpty || social.busy || !social.followsLoaded)
+            Button(books.count == 1 ? "Review 1 EPUB" : "Review \(books.count) EPUBs") { pendingPlan = makePlan(); review = true }
+                .disabled(social.local.unfinishedCollection != nil || books.isEmpty || selected.isEmpty || !selected.isSubset(of:social.follows) || social.library.disk.workspace == nil || social.busy || !social.followsLoaded)
         }
         .navigationTitle("Private share")
         .confirmationDialog("Confirm redistribution",isPresented:$review,titleVisibility:.visible) {
-            Button("I have permission · Send \(books.count) EPUBs") { send() }
+            if let plan = pendingPlan {
+                Button("I have permission · Send \(plan.files.count) EPUBs") {
+                    social.run { try await social.sendCollection(plan) }
+                }
+            }
         } message: {
-            Text("Recipients can keep permanent copies. Send to " + selected.sorted().map { name($0) + " (" + $0.prefix(12) + ")" }.joined(separator:", "))
+            Text("Recipients can keep permanent copies. Send to " + recipientSummary)
         }
-        .task {
-            guard !social.follows.isEmpty,
+        .task { if recipient == nil { await social.loadPeople() } }
+        .task(id:loadPictures) {
+            guard loadPictures, !social.follows.isEmpty,
                   let events = try? await social.query(["kinds":[0],"authors":social.follows,"limit":500]),
                   (try? social.checkContext()) != nil else { return }
             for event in events.sorted(by:{$0.created_at < $1.created_at}) where event.kind == 0 && social.follows.contains(event.pubkey) && event.content.utf8.count <= 16384 && Identity.verify(event) {
@@ -506,17 +572,20 @@ private struct CollectionComposer: View {
         }
     }
 
-    func send() {
-        let snapshot = books, recipients = selected, id = UUID().uuidString.lowercased()
+    var recipientSummary: String {
+        selected.sorted().map { key in
+            let address = NostrKeys.npub(publicKeyHex:key) ?? key
+            return "\(name(key)) (\(address))"
+        }.joined(separator:", ")
+    }
+
+    func makePlan() -> CollectionPlan {
         let memberships = shelves.filter { scope == "library" || (scope == "shelf" && $0.id == source) }
-        let kind = scope
-        social.run {
-            var files = [String:[String]]()
-            for book in snapshot {
-                files[book.id] = Array(Set(memberships.filter { $0.books.contains(book.id) }.map(\.name))).sorted()
-            }
-            try await social.sendCollection(CollectionPlan(id:id,scope:kind,recipients:recipients,files:files))
+        var files = [String:[String]]()
+        for book in books {
+            files[book.id] = Array(Set(memberships.filter { $0.books.contains(book.id) }.map(\.name))).sorted()
         }
+        return CollectionPlan(id:UUID().uuidString.lowercased(),scope:scope,recipients:selected,files:files)
     }
 }
 
@@ -549,5 +618,70 @@ private struct ReceivedCollections: View {
                 }.disabled(social.busy)
             }
         }.navigationTitle("Shared with me")
+    }
+}
+
+private struct FollowLabel: View {
+    @ObservedObject var social: SocialModel
+    let key: String
+    let action: String
+
+    var body: some View {
+        let address = NostrKeys.npub(publicKeyHex:key) ?? key
+        let identity = VStack(alignment:.leading,spacing:4) {
+            Text(social.readerName(key)).font(.headline).lineLimit(2)
+            Text("\(address.prefix(13))…\(address.suffix(8))")
+                .font(.caption.monospaced()).foregroundStyle(.secondary).accessibilityLabel(address)
+        }
+        HStack(spacing:12) {
+            Image(systemName:"person.crop.circle").font(.title).foregroundStyle(.tint)
+            if action.isEmpty {
+                identity
+            } else {
+                let prompt = Text(action).font(.subheadline).foregroundStyle(.tint)
+                ViewThatFits(in:.horizontal) {
+                    HStack(spacing:16) { identity; Spacer(); prompt }
+                    VStack(alignment:.leading,spacing:4) { identity; prompt }
+                }
+            }
+        }.padding(.vertical,4)
+    }
+}
+
+private struct GroupSearch: View {
+    @ObservedObject var social: SocialModel
+    @Binding var members: String
+    let proxy: ScrollViewProxy
+    @State private var search = ""
+
+    var body: some View {
+        let tokens = members.split { $0.isWhitespace || $0 == "," }.map(String.init)
+        let chosen = Set(tokens.compactMap { try? social.publicKey($0) })
+        TextField("Add a follow by name or public key",text:$search)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .id("groupSearch")
+            .onChange(of:search.isEmpty) {
+                if !search.isEmpty {
+                    withAnimation { proxy.scrollTo("groupSearch",anchor:.top) }
+                }
+            }
+        if !search.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+            let matches = social.matchingFollows(search).filter { !chosen.contains($0) }
+            if matches.isEmpty { Text("No more matching follows").foregroundStyle(.secondary) }
+            ForEach(matches.prefix(8),id:\.self) { key in
+                Button {
+                    members = (tokens + [NostrKeys.npub(publicKeyHex:key) ?? key]).joined(separator:" ")
+                    search = ""
+                } label: { FollowLabel(social:social,key:key,action:"Add to group") }
+                .accessibilityIdentifier("addGroupReader")
+                .disabled(tokens.count >= 200)
+            }
+        }
+        ForEach(chosen.sorted(),id:\.self) { key in
+            Button {
+                members = tokens.filter { (try? social.publicKey($0)) != key }.joined(separator:" ")
+            } label: { FollowLabel(social:social,key:key,action:"Remove from group") }
+            .accessibilityIdentifier("removeGroupReader")
+        }
     }
 }

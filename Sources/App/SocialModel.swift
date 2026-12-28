@@ -14,6 +14,7 @@ struct SocialLocalDisk: Codable {
     var feed: [SocialFeedItem] = []
     var seen: [String] = []
     var pendingFollows: [String]?
+    var profiles = [String:FollowProfile]()
     var follows: NostrEvent?
     var inbox: NostrEvent?
     var groups: [SocialGroupRecord] = []
@@ -28,7 +29,7 @@ struct SocialLocalDisk: Codable {
     var importedShelves: [String:String] = [:]
     var deliveryHistory: [String:SocialDeliverySummary] = [:]
     init() {}
-    enum CodingKeys: String,CodingKey { case unfinishedCollection,inboxTruncated,importedShelves,relays,copies,feed,seen,pendingFollows,follows,inbox,groups,tombstones,deletedAddresses,policies,directRecipients,signedTimes,uploads,deliveryHistory }
+    enum CodingKeys: String,CodingKey { case profiles,unfinishedCollection,inboxTruncated,importedShelves,relays,copies,feed,seen,pendingFollows,follows,inbox,groups,tombstones,deletedAddresses,policies,directRecipients,signedTimes,uploads,deliveryHistory }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy:CodingKeys.self)
         relays = try c.decodeIfPresent([String].self,forKey:.relays) ?? ["wss://relay.primal.net"]
@@ -36,6 +37,7 @@ struct SocialLocalDisk: Codable {
         feed = try c.decodeIfPresent([SocialFeedItem].self,forKey:.feed) ?? []
         seen = try c.decodeIfPresent([String].self,forKey:.seen) ?? []
         pendingFollows = try c.decodeIfPresent([String].self,forKey:.pendingFollows)
+        profiles = (try? c.decode([String:FollowProfile].self,forKey:.profiles)) ?? [:]
         follows = try c.decodeIfPresent(NostrEvent.self,forKey:.follows)
         inbox = try c.decodeIfPresent(NostrEvent.self,forKey:.inbox)
         groups = try c.decodeIfPresent([SocialGroupRecord].self,forKey:.groups) ?? []
@@ -100,7 +102,7 @@ struct SocialGroupRecord: Codable, Identifiable { var id: String; var name: Stri
     let path: URL
     let configPath: URL
     @Published var config: SocialConfig
-    var followsLoaded = false
+    @Published var followsLoaded = false
     var queryOverride: (([String:Any]) async throws -> [NostrEvent])?
     var publisherOverride: (@Sendable (NostrEvent,String,Identity) async throws -> String)?
     var deferDelivery = false
@@ -1036,5 +1038,94 @@ extension SocialModel {
         }
         local.importedShelves[key] = id
         try await saveShelf(name:name,audience:"private",id:id,bookIDs:books)
+    }
+}
+
+struct FollowProfile: Codable {
+    let name: String?
+    let timestamp: Int
+    let eventID: String
+
+    static func clean(_ value: String?) -> String? {
+        guard let text = value?.trimmingCharacters(in:.whitespacesAndNewlines),
+              !text.isEmpty, text.utf8.count <= 160,
+              !text.unicodeScalars.contains(where: {
+                  $0.properties.isBidiControl || CharacterSet.controlCharacters.contains($0)
+              }) else { return nil }
+        return text
+    }
+}
+
+extension SocialModel {
+    func readerName(_ key: String) -> String {
+        local.profiles[key]?.name ?? FollowProfile.clean(discoveredReaders.first { $0.id == key }?.name) ?? "Unnamed reader"
+    }
+
+    func matchingFollows(_ text: String) -> [String] {
+        let term = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        return Set(follows).filter { key in
+            key != account && SocialGiftWrap.validHex(key,bytes:32) &&
+            (term.isEmpty || readerName(key).localizedStandardContains(term) ||
+             key.localizedCaseInsensitiveContains(term) ||
+             NostrKeys.npub(publicKeyHex:key)?.localizedCaseInsensitiveContains(term) == true)
+        }.sorted {
+            let order = readerName($0).localizedStandardCompare(readerName($1))
+            return order == .orderedSame ? $0 < $1 : order == .orderedAscending
+        }
+    }
+
+    // Read only. Opening People must never run the delivery or config sync queue.
+    func loadPeople() async {
+        guard let account, (try? checkContext()) != nil else { return }
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["ALEXANDRIA_SIMULATOR_EPUB"] != nil {
+            let keys = ["a","b","c"].map { String(repeating:$0,count:64) }
+            local.pendingFollows = keys
+            for key in keys.prefix(2) {
+                local.profiles[key] = FollowProfile(name:"Alex Chen",timestamp:1,eventID:"fixture")
+            }
+            return
+        }
+        #endif
+        if !followsLoaded,
+           let events = try? await query(["kinds":[3],"authors":[account],"limit":5]),
+           !Task.isCancelled, (try? checkContext()) != nil, !followsLoaded,
+           let latest = events.filter({ $0.kind == 3 && $0.pubkey == account &&
+               $0.created_at <= Int(Date().timeIntervalSince1970)+300 && Identity.verify($0)
+           }).max(by:{ $0.created_at < $1.created_at }),
+           latest.created_at > (local.follows?.created_at ?? 0) {
+            local.follows = latest
+            try? save()
+        }
+        let keys = matchingFollows("")
+        for start in stride(from:0,to:keys.count,by:200) {
+            let batch = Array(keys.dropFirst(start).prefix(200))
+            guard !Task.isCancelled, (try? checkContext()) != nil else { return }
+            let events: [NostrEvent]
+            do {
+                events = try await query(["kinds":[0],"authors":batch,"limit":500])
+            } catch is CancellationError {
+                return
+            } catch {
+                continue
+            }
+            guard !Task.isCancelled, (try? checkContext()) != nil else { return }
+            let current = Set(follows)
+            let allowed = Set(batch).intersection(current)
+            var profiles = local.profiles.filter { current.contains($0.key) }
+            for event in events where event.kind == 0 && allowed.contains(event.pubkey) &&
+                event.created_at <= Int(Date().timeIntervalSince1970)+300 &&
+                event.content.utf8.count <= 16384 && Identity.verify(event) {
+                if let old = profiles[event.pubkey], old.timestamp > event.created_at ||
+                    (old.timestamp == event.created_at && old.eventID <= event.id) { continue }
+                guard let fields = try? JSONSerialization.jsonObject(with:Data(event.content.utf8)) as? [String:Any] else { continue }
+                let name = ["display_name","displayName","name"].compactMap {
+                    FollowProfile.clean(fields[$0] as? String)
+                }.first
+                profiles[event.pubkey] = FollowProfile(name:name,timestamp:event.created_at,eventID:event.id)
+            }
+            local.profiles = profiles
+            try? save()
+        }
     }
 }
